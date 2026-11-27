@@ -621,11 +621,30 @@ final class SpeechController: NSObject, ObservableObject {
     ) async throws -> (audio: Data, boundaries: [EdgeSentenceBoundary]) {
         var attempt = 0
         var lastError: Error?
+        // The whole retry story of one fetch, dumped on final failure. A
+        // "gave up after 47 attempts over 4 minutes" line answers the
+        // in-transit failure question ("the tunnel") that the error text
+        // alone cannot.
+        let startedAt = Date()
+        defer {
+            if attempt > 0 {
+                Self.log.notice(
+                    "chunk \(chunkIndex) 拉取结束: 共尝试 \(attempt) 次, 历时 \(Int(-startedAt.timeIntervalSinceNow))s, 结果 \(lastError.map { String(describing: $0) } ?? "成功"), 网络 \(Self.networkRecovery.isSatisfied ? "正常" : "不可达")"
+                )
+            }
+        }
 
         while true {
             try Task.checkCancellation()
             do {
-                return try await Self.audio(for: chunk, key: key, settings: settings, store: store)
+                let audio = try await Self.audio(for: chunk, key: key, settings: settings, store: store)
+                if attempt > 0 {
+                    // The recovery itself used to be silent: a listener in a
+                    // tunnel saw silence, then audio, and the log had no
+                    // record the wait-for-network loop had done its job.
+                    Self.log.info("chunk \(chunkIndex) 在第 \(attempt) 次重试后成功（网络已恢复）")
+                }
+                return audio
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -633,7 +652,7 @@ final class SpeechController: NSObject, ObservableObject {
                 // time; waiting will not fix either. Everything else — a reset
                 // socket, a timeout, a handover — is worth waiting out.
                 if SpeechRetryRules.isPermanent(error) {
-                    Self.log.error("chunk \(chunkIndex) 失败且重试无用: \(String(describing: error), privacy: .public)")
+                    Self.log.error("chunk \(chunkIndex) 失败且重试无用（第 \(attempt + 1) 次）: \(String(describing: error), privacy: .public)")
                     throw error
                 }
 
@@ -1067,7 +1086,13 @@ final class SpeechController: NSObject, ObservableObject {
     }
 
     private func fail(_ error: Error) {
-        Self.log.error("TTS 失败并停止播放: \(String(describing: error), privacy: .public)")
+        // The error alone says what broke; the context says where. Together
+        // they distinguish "the first fetch of a session died instantly" (a
+        // configuration or account problem) from "an outage outlasted every
+        // retry deep into a chapter" (the road), which need opposite fixes.
+        Self.log.error(
+            "TTS 失败并停止播放: \(String(describing: error), privacy: .public) — 引擎 \(self.settings.engine.rawValue, privacy: .public), chunkIndex \(self.chunkIndex(containing: self.currentIndex).map(String.init(describing:)) ?? "无"), 句子 \(self.currentIndex)/\(self.sentences.count), 网络 \(Self.networkRecovery.isSatisfied ? "正常" : "不可达")"
+        )
         isSpeaking = false
         isPaused = false
         isPreparing = false
