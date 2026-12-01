@@ -1923,24 +1923,46 @@ final class AppModel: ObservableObject {
     }
 
     /// Caches every chapter of a freshly added book when the user asked for it.
+    ///
+    /// Locking the screen would otherwise suspend the app and freeze the
+    /// downloads mid-book. `CacheBackgroundKeeper` holds a background task
+    /// assertion for as long as the system allows (a few minutes), so a walk
+    /// with the phone pocketed keeps filling the cache; after the window
+    /// closes the loop stops cleanly and the next app open resumes from where
+    /// it stopped, because every iteration skips chapters already on disk.
     private func cacheWholeBookInBackground(book: Book, chapters: [Chapter]) async {
         let cached = await store.cachedChapterURLs(bookID: book.id)
         let cachedIndices = Set(chapters.enumerated().filter { cached.contains($0.element.url) }.map { $0.offset })
         let plan = CachePlanner.missingForWholeBook(chapterCount: chapters.count, alreadyCached: cachedIndices)
         guard !plan.isEmpty else { return }
 
+        #if canImport(UIKit)
+        let keeper = CacheBackgroundKeeper.shared
+        keeper.begin(reason: "whole-book-cache")
+        defer { keeper.end() }
+        #endif
+
         var done = 0
         var failed = 0
         for index in plan {
             if Task.isCancelled { break }
+            #if canImport(UIKit)
+            // The assertion's expiry callback ended it; keep looping but stop
+            // starting new downloads — the app is about to be suspended and
+            // an in-flight request would be killed mid-body anyway.
+            if !keeper.isHolding { break }
+            #endif
             if await cacheChapter(book: book, chapter: chapters[index]) {
                 done += 1
             } else {
                 failed += 1
             }
         }
+        let stoppedEarly = done + failed < plan.count
         showBanner(
-            failed == 0 ? "「\(book.name)」全本缓存完成（\(done) 章）" : "「\(book.name)」缓存完成，\(failed) 章失败",
+            failed == 0
+                ? (stoppedEarly ? "「\(book.name)」已缓存 \(done) 章（后台时间用完，下次打开续传）" : "「\(book.name)」全本缓存完成（\(done) 章）")
+                : "「\(book.name)」缓存完成，\(failed) 章失败",
             isError: failed > 0
         )
     }

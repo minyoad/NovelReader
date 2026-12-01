@@ -629,8 +629,23 @@ final class ReaderModel: ObservableObject {
 
         var done = 0
         var failures = 0
+        #if canImport(UIKit)
+        // Same deal as the add-to-shelf path: a pocketed phone suspends the
+        // app and freezes plain downloads. Hold the assertion so the sweep
+        // survives the lock for as long as the system allows, and stop
+        // cleanly when the window closes — the next run skips what landed.
+        let keeper = CacheBackgroundKeeper.shared
+        keeper.begin(reason: "reader-whole-book-cache")
+        defer { keeper.end() }
+        #endif
         for index in plan {
             if Task.isCancelled { break }
+            #if canImport(UIKit)
+            if !keeper.isHolding {
+                showToast("后台时间用完，缓存暂停（重新打开 App 继续续传）")
+                break
+            }
+            #endif
             let ok = await app.cacheChapter(book: book, chapter: chapters[index])
             if ok {
                 done += 1
@@ -640,7 +655,9 @@ final class ReaderModel: ObservableObject {
             bookCacheProgress = Double(done + failures) / Double(plan.count)
             await refreshCacheStats()
         }
-        showToast(failures == 0 ? "全本缓存完成（\(done) 章）" : "缓存完成，\(failures) 章失败")
+        if !(done + failures < plan.count) || failures > 0 || done > 0 {
+            showToast(failures == 0 ? "全本缓存完成（\(done) 章）" : "缓存完成，\(failures) 章失败")
+        }
     }
 
     /// Clears every cached body for this book.
