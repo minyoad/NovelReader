@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Which speech engine reads a chapter aloud.
 public enum TTSEngine: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -11,6 +14,7 @@ public enum TTSEngine: String, Codable, CaseIterable, Identifiable, Sendable {
     case azure
     case doubao
     case cosyVoice
+    case fishAudio
     case openAICompatible
 
     public var id: String { rawValue }
@@ -20,6 +24,7 @@ public enum TTSEngine: String, Codable, CaseIterable, Identifiable, Sendable {
         case .azure: return "Azure 语音"
         case .doubao: return "豆包语音"
         case .cosyVoice: return "CosyVoice 自部署"
+        case .fishAudio: return "Fish Audio"
         case .system: return "系统朗读"
         case .edge: return "Edge 在线（推荐）"
         case .openAICompatible: return "自定义接口"
@@ -34,6 +39,8 @@ public enum TTSEngine: String, Codable, CaseIterable, Identifiable, Sendable {
             return "豆包语音合成，使用新版控制台的语音 API Key。需开通对应资源与音色，试用结束后按服务计费。"
         case .cosyVoice:
             return "连接电脑或服务器上自部署的 CosyVoice 网关；模型在服务器运行，不会下载到手机。"
+        case .fishAudio:
+            return "fish.audio 语音合成，音色自然，需在 fish.audio 注册并填写 API Key；免费模型可填模型名（如 s1-pro-free），可留空参考音色使用默认声音。"
         case .system:
             return "iOS 内置语音，完全离线、没有延迟，但长句听起来机械。可在系统「辅助功能 → 朗读内容」里下载更好的中文语音。"
         case .edge:
@@ -52,6 +59,7 @@ public struct RemoteTTSSettings: Codable, Hashable, Sendable {
     public var azure = SpeechServiceSettings(voice: "zh-CN-XiaoxiaoNeural", region: "eastasia")
     public var doubao = SpeechServiceSettings(voice: "", resourceID: "seed-tts-2.0")
     public var cosyVoice = SpeechServiceSettings(model: "cosyvoice", voice: "default")
+    public var fishAudio = SpeechServiceSettings(model: "s3-pro-free", voice: "")
 
     /// Edge voice short name, e.g. `zh-CN-YunxiNeural`.
     public var edgeVoice: String
@@ -87,7 +95,7 @@ public struct RemoteTTSSettings: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case edgeVoice, baseURL, model, voice, apiKey, azure, doubao, cosyVoice
+        case edgeVoice, baseURL, model, voice, apiKey, azure, doubao, cosyVoice, fishAudio
     }
 
     /// Tolerant decoding so adding a field never wipes the rest.
@@ -97,6 +105,7 @@ public struct RemoteTTSSettings: Codable, Hashable, Sendable {
         azure = try container.decodeIfPresent(SpeechServiceSettings.self, forKey: .azure) ?? defaults.azure
         doubao = try container.decodeIfPresent(SpeechServiceSettings.self, forKey: .doubao) ?? defaults.doubao
         cosyVoice = try container.decodeIfPresent(SpeechServiceSettings.self, forKey: .cosyVoice) ?? defaults.cosyVoice
+        fishAudio = try container.decodeIfPresent(SpeechServiceSettings.self, forKey: .fishAudio) ?? defaults.fishAudio
         edgeVoice = try container.decodeIfPresent(String.self, forKey: .edgeVoice) ?? defaults.edgeVoice
         baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? defaults.baseURL
         model = try container.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
@@ -115,6 +124,71 @@ public struct TTSVoiceOption: Identifiable, Hashable, Sendable {
         self.id = id
         self.name = name
         self.detail = detail
+    }
+}
+
+/// One voice model from fish.audio's public library (`GET /model`).
+public struct FishAudioModel: Identifiable, Hashable, Sendable, Codable {
+    public var id: String
+    public var title: String
+    public var taskCount: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case id = "_id"
+        case title
+        case taskCount = "task_count"
+    }
+
+    public init(id: String, title: String, taskCount: Int = 0) {
+        self.id = id
+        self.title = title
+        self.taskCount = taskCount
+    }
+}
+
+/// Fetches fish.audio's voice list for the settings picker.
+///
+/// The library is paginated; a couple of pages of the most-used Chinese
+/// voices is enough to pick from, and a hand-pasted ID stays supported for
+/// anything not in the list.
+public enum FishAudioVoiceList {
+    public static func fetch(
+        apiKey: String,
+        language: String = "zh",
+        pages: Int = 2,
+        pageSize: Int = 30,
+        proxy: String = ""
+    ) async throws -> [FishAudioModel] {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw ProviderSpeechError.configuration }
+        var seen = Set<String>()
+        var models: [FishAudioModel] = []
+        let session = SpeechSession.make(proxy: proxy)
+        var components = URLComponents(string: "https://api.fish.audio/model")!
+        components.queryItems = [
+            URLQueryItem(name: "page_size", value: String(pageSize)),
+            URLQueryItem(name: "language", value: language),
+            URLQueryItem(name: "sort_by", value: "task_count"),
+        ]
+        let baseURLString = components.url!.absoluteString
+        for page in 1...max(1, pages) {
+            guard let url = URL(string: baseURLString + "&page_number=\(page)") else {
+                throw ProviderSpeechError.configuration
+            }
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.timeoutInterval = 30
+            let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse else { throw ProviderSpeechError.invalidAudio }
+            guard (200...299).contains(http.statusCode) else { throw ProviderSpeechError.http(http.statusCode) }
+            struct Page: Decodable { var items: [FishAudioModel] }
+            let decoded = try JSONDecoder().decode(Page.self, from: data)
+            for model in decoded.items where seen.insert(model.id).inserted {
+                models.append(model)
+            }
+        }
+        return models.sorted { $0.taskCount > $1.taskCount }
     }
 }
 
@@ -176,6 +250,7 @@ extension TTSSettings {
         case .azure: return [remote.azure.region, remote.azure.voice, "mp3-v1"].joined(separator: "@")
         case .doubao: return [remote.doubao.resourceID, remote.doubao.voice, "mp3-v1"].joined(separator: "@")
         case .cosyVoice: return [remote.cosyVoice.baseURL, remote.cosyVoice.model, remote.cosyVoice.voice, "wav-v1"].joined(separator: "@")
+        case .fishAudio: return [remote.fishAudio.model, remote.fishAudio.voice, "mp3-v1"].joined(separator: "@")
         default: return ""
         }
     }

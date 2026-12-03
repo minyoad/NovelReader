@@ -228,6 +228,7 @@ final class AppModel: ObservableObject {
         loaded.tts.remote.azure.apiKey = Keychain.get("tts.azure.apiKey") ?? ""
         loaded.tts.remote.doubao.apiKey = Keychain.get("tts.doubao.apiKey") ?? ""
         loaded.tts.remote.cosyVoice.apiKey = Keychain.get("tts.cosyVoice.apiKey") ?? ""
+        loaded.tts.remote.fishAudio.apiKey = Keychain.get("tts.fishAudio.apiKey") ?? ""
         loaded.sync.webdav.password = Keychain.get("sync.webdavPassword") ?? ""
         loaded.sync.s3.secretKey = Keychain.get("sync.s3SecretKey") ?? ""
         loaded.sync.s3.sessionToken = Keychain.get("sync.s3SessionToken") ?? ""
@@ -400,7 +401,8 @@ final class AppModel: ObservableObject {
         }
         for (key, value) in [("tts.azure.apiKey", settings.tts.remote.azure.apiKey),
                              ("tts.doubao.apiKey", settings.tts.remote.doubao.apiKey),
-                             ("tts.cosyVoice.apiKey", settings.tts.remote.cosyVoice.apiKey)] {
+                             ("tts.cosyVoice.apiKey", settings.tts.remote.cosyVoice.apiKey),
+                             ("tts.fishAudio.apiKey", settings.tts.remote.fishAudio.apiKey)] {
             if value.isEmpty { Keychain.delete(key) }
             else { Keychain.set(value, for: key) }
         }

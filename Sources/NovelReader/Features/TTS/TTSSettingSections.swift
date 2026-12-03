@@ -24,7 +24,7 @@ enum TTSSettingSections {
                 }
             }
             Section("更多服务") {
-                ForEach([TTSEngine.cosyVoice, .openAICompatible]) { engine in
+                ForEach([TTSEngine.cosyVoice, .fishAudio, .openAICompatible]) { engine in
                     Text(engineOptionName(engine, settings: tts.wrappedValue)).tag(engine)
                 }
             }
@@ -79,6 +79,8 @@ enum TTSSettingSections {
             serviceOptions(tts.remote.doubao, engine: .doubao)
         case .cosyVoice:
             serviceOptions(tts.remote.cosyVoice, engine: .cosyVoice)
+        case .fishAudio:
+            fishAudioOptions(tts.remote.fishAudio, proxy: tts.wrappedValue.proxy)
         case .openAICompatible:
             customEndpoint(tts)
         }
@@ -218,8 +220,24 @@ enum TTSSettingSections {
             .font(.caption).foregroundStyle(.secondary)
     }
 
-    private static func serviceField(_ title: String, value: Binding<String>, hint: String) -> some View {
-        LabeledContent(title) {
+    /// fish.audio: key, model tier, and a voice picked from the library or
+    /// pasted by hand.
+    @ViewBuilder
+    private static func fishAudioOptions(_ service: Binding<SpeechServiceSettings>, proxy: String) -> some View {
+        HStack {
+            Text("API Key")
+            SecureField("必填", text: service.apiKey)
+                .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
+        }
+        serviceField("模型", value: service.model, hint: "s3-pro-free")
+        FishAudioVoicePicker(service: service, proxy: proxy)
+        Text("在 fish.audio 注册后于 API 页面生成 Key。模型名决定了计费档位，`s3-pro-free` 为免费档；音色可从 fish.audio 音色库中选取，也可手动粘贴音色 ID，留空使用默认声音。")
+            .font(.caption).foregroundStyle(.secondary)
+        Text("密钥保存在本机钥匙串。填写后点击下方试听，确认服务与音色可用。")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+
+    private static func serviceField(_ title: String, value: Binding<String>, hint: String) -> some View {        LabeledContent(title) {
             TextField(hint, text: value).multilineTextAlignment(.trailing)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
         }

@@ -69,6 +69,24 @@ public struct ProviderSpeechClient: Sendable {
                 "model": service.model, "input": text, "voice": service.voice,
                 "response_format": "wav", "speed": max(0.5, min(2, settings.rate / 0.5))
             ])
+        case .fishAudio:
+            let service = settings.remote.fishAudio
+            let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { throw ProviderSpeechError.configuration }
+            request = URLRequest(url: URL(string: "https://api.fish.audio/v1/tts")!)
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.setValue(service.model.isEmpty ? "s3-pro-free" : service.model, forHTTPHeaderField: "model")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var body: [String: Any] = [
+                "text": text,
+                "format": "mp3",
+                "normalize": true,
+                "chunk_length": 300,
+                "prosody": ["speed": max(0.25, min(4, settings.rate / 0.5)), "volume": 0]
+            ]
+            let reference = service.voice.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !reference.isEmpty { body["reference_id"] = reference }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
         default: throw ProviderSpeechError.configuration
         }
         request.httpMethod = "POST"

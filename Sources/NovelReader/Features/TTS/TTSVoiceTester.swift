@@ -58,7 +58,7 @@ final class TTSVoiceTester: ObservableObject {
                         volume: settings.volume,
                         proxy: settings.proxy
                     ).audio
-                case .azure, .doubao, .cosyVoice:
+                case .azure, .doubao, .cosyVoice, .fishAudio:
                     audio = try await ProviderSpeechClient().synthesize(text: Self.sample, settings: settings)
                 case .openAICompatible:
                     audio = try await OpenAISpeechClient().synthesize(

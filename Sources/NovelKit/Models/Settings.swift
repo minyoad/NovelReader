@@ -332,6 +332,8 @@ public struct TTSSettings: Codable, Hashable, Sendable {
             return remote.doubao.hasVoiceAndKey && !remote.doubao.resourceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .cosyVoice:
             return remote.cosyVoice.speechURL != nil && !remote.cosyVoice.model.isEmpty && !remote.cosyVoice.voice.isEmpty
+        case .fishAudio:
+            return !remote.fishAudio.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .openAICompatible:
             return remote.speechURL != nil && !remote.model.isEmpty
         }
