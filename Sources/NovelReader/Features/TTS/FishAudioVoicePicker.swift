@@ -58,34 +58,30 @@ struct FishAudioVoicePicker: View {
                 ProgressView()
                 Spacer()
             }
-        } else if !models.isEmpty {
-            // A compact grid of the popular voices; the full list would be
-            // unwieldy in a form row, and the hand-paste path covers the rest.
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
-                ForEach(models.prefix(18)) { model in
-                    Button {
-                        service.wrappedValue.voice = model.id
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.title)
-                                .lineLimit(1)
-                                .font(.footnote)
-                            Text("\(model.taskCount) 次使用")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(model.id == selectedID ? Color.accentColor.opacity(0.18) : Color(.secondarySystemFill))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(model.id == selectedID ? Color.accentColor : .clear, lineWidth: 1.5)
-                        )
+        } else {
+            // Recommended narration voices first — usable before any network
+            // call and immune to the library's meme-heavy popularity ranking —
+            // then the fetched popular list once loaded.
+            let recommended = FishAudioVoiceList.recommended.filter { $0.id != selectedID }
+            let fetched = models.filter { model in
+                !FishAudioVoiceList.recommended.contains { $0.id == model.id }
+            }.prefix(18)
+            if !recommended.isEmpty || !models.isEmpty {
+                Text("推荐 · 小说朗读")
+                    .font(.caption).foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
+                    ForEach(recommended) { model in
+                        voiceCard(model)
                     }
-                    .buttonStyle(.plain)
+                }
+                if !fetched.isEmpty {
+                    Text("音色库热门")
+                        .font(.caption).foregroundStyle(.secondary)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
+                        ForEach(Array(fetched)) { model in
+                            voiceCard(model)
+                        }
+                    }
                 }
             }
         }
@@ -109,6 +105,32 @@ struct FishAudioVoicePicker: View {
         }
     }
 
+    private func voiceCard(_ model: FishAudioModel) -> some View {
+        Button {
+            service.wrappedValue.voice = model.id
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.title)
+                    .lineLimit(1)
+                    .font(.footnote)
+                Text("\(model.taskCount) 次使用")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(model.id == selectedID ? Color.accentColor.opacity(0.18) : Color(.secondarySystemFill))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(model.id == selectedID ? Color.accentColor : .clear, lineWidth: 1.5)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
     private var selectedID: String {
         service.wrappedValue.voice.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -116,7 +138,10 @@ struct FishAudioVoicePicker: View {
     private var displayName: String {
         let id = selectedID
         guard !id.isEmpty else { return "默认声音" }
-        return models.first(where: { $0.id == id })?.title ?? id
+        if let model = models.first(where: { $0.id == id }) {
+            return model.title
+        }
+        return FishAudioVoiceList.recommended.first { $0.id == id }?.title ?? id
     }
 
     private func loadIfNeeded() async {

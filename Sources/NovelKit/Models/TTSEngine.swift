@@ -152,6 +152,20 @@ public struct FishAudioModel: Identifiable, Hashable, Sendable, Codable {
 /// voices is enough to pick from, and a hand-pasted ID stays supported for
 /// anything not in the list.
 public enum FishAudioVoiceList {
+    /// Hand-picked voices that suit long-form novel narration. The library's
+    /// popularity ranking is dominated by meme and advertisement voices, so
+    /// these are pinned to the top of the picker instead of being left to be
+    /// found by scrolling.
+    public static let recommended: [FishAudioModel] = [
+        FishAudioModel(id: "6fc59d2b56cf402eb572934114c8d8aa", title: "仿真人 · 故事男声", taskCount: 53_000),
+        FishAudioModel(id: "59cb5986671546eaa6ca8ae6f29f6d22", title: "央视配音 · 男声旁白", taskCount: 162_000),
+        FishAudioModel(id: "faccba1a8ac54016bcfc02761285e67f", title: "温柔动听女声", taskCount: 87_000),
+        FishAudioModel(id: "c7cbda1c101c4ce8906c046f01eca1a2", title: "董宇辉 · 温暖男声", taskCount: 60_000),
+        FishAudioModel(id: "bbfff76fd7c74f35a04a33366574f2d6", title: "江湖 · 评书男声", taskCount: 45_000),
+        FishAudioModel(id: "80cf680e668c44fc8d5795f80d903f7a", title: "贾小军 · 纪录片旁白", taskCount: 41_000),
+        FishAudioModel(id: "0ab6ea77e6684c76b57bada57c414698", title: "齐静春 · 仙侠男声", taskCount: 32_000),
+    ]
+
     public static func fetch(
         apiKey: String,
         language: String = "zh",
