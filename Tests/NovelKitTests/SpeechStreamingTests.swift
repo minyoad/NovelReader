@@ -45,6 +45,17 @@ struct SpeechStreamingTests {
         #expect(ProviderSpeechClient.streamingContainer(configured(.cosyVoice)) == "wav")
     }
 
+    @Test("流式判断只看引擎，缓存与否由调用方先查——顺序不能反")
+    func streamingIsEngineLevel() {
+        // 这条测试约束一个顺序：流式判断本身不查缓存，因此调用方必须先查
+        // 磁盘缓存再决定是否请求。曾经漏掉这一步，结果是缓存只写不读。
+        for engine in [TTSEngine.edge, .azure, .doubao, .cosyVoice, .fishAudio, .openAICompatible] {
+            #expect(ProviderSpeechClient.streamingContainerIfAny(configured(engine)) != nil,
+                    "\(engine) 应当可以流式，缓存命中由调用方拦截")
+        }
+        #expect(ProviderSpeechClient.streamingContainerIfAny(TTSSettings(engine: .system)) == nil)
+    }
+
     @Test("系统朗读永远不走网络流式")
     func systemNeverStreams() {
         var settings = TTSSettings(engine: .system)

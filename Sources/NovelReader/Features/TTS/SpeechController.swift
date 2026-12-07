@@ -871,6 +871,25 @@ final class SpeechController: NSObject, ObservableObject {
         fromSentence sentence: Int,
         streaming container: String
     ) async throws {
+        // The disk cache comes first, always, and before anything is opened.
+        // A complete file loads into `AVAudioPlayer` instantly and costs no
+        // request at all, which is strictly better than streaming one that is
+        // already saved. Checking it here rather than only on the non-streaming
+        // path is what keeps "a chapter you have listened to starts at once"
+        // true after streaming was introduced: without it every replay went
+        // back to the network and the cache only grew.
+        if settings.cacheEnabled, let store, let cached = await store.loadSpeech(key: key) {
+            guard !Task.isCancelled else { return }
+            await store.touchSpeech(key: key)
+            let cachedBoundaries = await store.loadSpeechBoundaries(key: key)
+            beginPlayback(
+                audio: cached, boundaries: cachedBoundaries,
+                chunkIndex: index, fromSentence: sentence
+            )
+            Self.log.debug("chunk \(index) 命中朗读缓存")
+            return
+        }
+
         guard let player = try? StreamingAudioPlayer(containerHint: container) else {
             // No player (unexpected): fall back to the whole-file path rather
             // than failing.
