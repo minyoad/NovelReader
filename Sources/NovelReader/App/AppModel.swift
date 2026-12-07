@@ -1960,11 +1960,34 @@ final class AppModel: ObservableObject {
                 failed += 1
             }
         }
-        let stoppedEarly = done + failed < plan.count
+        // Cleaning what was just downloaded runs inside the same background
+        // window: a chapter cached but not cleaned still forces the speech
+        // path into a synchronous whole-chapter AI pass on arrival, which is
+        // the "switching chapters takes forever" wait. Same resume semantics
+        // as the downloads — a window that closed early continues next open.
+        var cleaned = 0
+        if settings.aiAutoClean, settings.ai.isUsable {
+            for index in plan {
+                if Task.isCancelled { break }
+                #if canImport(UIKit)
+                if !keeper.isHolding { break }
+                #endif
+                guard let content = await store.loadContent(bookID: book.id, chapterURL: chapters[index].url),
+                      !content.cleaned else { continue }
+                if await autoCleanAndSave(content, bookID: book.id) != nil {
+                    cleaned += 1
+                }
+            }
+        }
+        let stoppedEarly = done + failed < plan.count || cleaned > 0 && cleaned < plan.count
         showBanner(
-            failed == 0
-                ? (stoppedEarly ? "「\(book.name)」已缓存 \(done) 章（后台时间用完，下次打开续传）" : "「\(book.name)」全本缓存完成（\(done) 章）")
-                : "「\(book.name)」缓存完成，\(failed) 章失败",
+            failed == 0 && settings.aiAutoClean && settings.ai.isUsable
+                ? (stoppedEarly
+                    ? "「\(book.name)」已缓存 \(done) 章、已清理 \(cleaned) 章（后台时间用完，下次打开续传）"
+                    : "「\(book.name)」全本缓存完成（\(done) 章，已 AI 清理 \(cleaned) 章）")
+                : (failed == 0
+                    ? "「\(book.name)」全本缓存完成（\(done) 章）"
+                    : "「\(book.name)」缓存完成，\(failed) 章失败"),
             isError: failed > 0
         )
     }
@@ -2066,17 +2089,20 @@ final class AppModel: ObservableObject {
         return content
     }
 
-    /// Fetches one chapter. Never waits for the model.
+    /// Fetches one chapter's text — the single source of truth for what both
+    /// silent reading and speech see.
     ///
-    /// Turning a page must not block on a network round trip to an AI service,
-    /// so this only returns the chapter as fetched (or as cached). Chapters are
-    /// cleaned *ahead* by `cleanAhead`, so the one the reader is about to open
-    /// is already clean on disk and loads at plain download speed.
+    /// The cache decides the variant: a cleaned copy on disk is returned as
+    /// is, and a cached original is returned uncleaned. Nothing here ever runs
+    /// a model inline; `synchronous` only exists for callers that must have a
+    /// cleaned copy and can afford to wait, and the reader no longer passes
+    /// `true` — cleaning happens ahead of the reader (`cleanAhead`) or after a
+    /// whole-book cache, so reading and listening always show the same text
+    /// and a page turn or chapter switch never waits on an AI call.
     ///
-    /// `synchronous` is the one exception — reading aloud. `SpeechController`
-    /// starts from whatever text it is handed, so a chapter that is about to be
-    /// spoken is cleaned before it is returned, otherwise the ad lines get read
-    /// out loud.
+    /// Only when the text is fetched fresh *and* the caller is the speech
+    /// path waiting for it is it cleaned immediately, so the ads never get
+    /// read aloud during that first listen.
     func chapterContentPrepared(
         book: Book,
         chapter: Chapter,
@@ -2219,6 +2245,19 @@ final class AppModel: ObservableObject {
         } catch {
             return nil
         }
+    }
+
+    /// Cleans a chapter and writes the cleaned copy back to the cache.
+    ///
+    /// The whole-book sweep calls this after downloading: AI cleanup is what
+    /// the speech path otherwise has to do synchronously on arrival, so a
+    /// cleaned cache is what makes switching chapters while listening instant.
+    /// Returns the cleaned content, or nil when the pass changed nothing or
+    /// failed — the cached original stays either way.
+    func autoCleanAndSave(_ content: ChapterContent, bookID: UUID) async -> ChapterContent? {
+        guard let cleaned = await autoClean(content, bookID: bookID) else { return nil }
+        await store.saveContent(cleaned, bookID: bookID)
+        return cleaned
     }
 
     func aiClean(

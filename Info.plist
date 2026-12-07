@@ -17,8 +17,11 @@
     </array>
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
+    <!-- Bumped by hand for each device install; the settings "版本" row shows
+         it, which is the only way to confirm an over-the-air reinstall actually
+         landed when the bundle id (and so the icon) never changes. -->
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>20261207.1</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UIBackgroundModes</key>

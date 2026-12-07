@@ -345,10 +345,14 @@ final class ReaderModel: ObservableObject {
                 book: book,
                 chapter: chapter,
                 cache: mode.cachesChapters,
-                // Reading aloud starts from the text it is given, so the ads
-                // have to be gone before playback; silent reading shows the
-                // chapter at once and relies on the cleaning-ahead queue.
-                synchronous: shouldSpeak
+                // Both silent reading and reading aloud use the same text: a
+                // cleaned copy if the cache has one, otherwise the original.
+                // Nothing is cleaned on the fly here — the page turn never
+                // waits on a model, and the speech path never waits either.
+                // Cleaning happens ahead of the reader (see `cleanAhead`) and
+                // after a whole-book cache, and the cleaned copy is simply
+                // picked up the next time the chapter is opened.
+                synchronous: false
             )
             guard chapterLoadID == loadID, !Task.isCancelled else { return }
             setContent(fetched)            // A trial read has no shelf entry to record progress against: the
@@ -392,7 +396,7 @@ final class ReaderModel: ObservableObject {
                         book: book,
                         chapter: chapter,
                         cache: mode.cachesChapters,
-                        synchronous: true
+                        synchronous: false
                     )
                     guard chapterLoadID == loadID, !Task.isCancelled else { return }
                     setContent(retried)
@@ -523,14 +527,19 @@ final class ReaderModel: ObservableObject {
         nextChapterPrefetchTask = Task { [weak self] in
             let fetched: ChapterContent?
             do {
-                fetched = try await app.chapterContent(book: book, chapter: chapter, cache: cache)
+                // `Prepared`, not raw: the speech look-ahead must see the same
+                // text playback will read. A chapter cleaned in the cache is
+                // fine, but one cached uncleaned would synthesize from the raw
+                // text here and then never match the cache key of the cleaned
+                // text `load` actually plays — the look-ahead silently wasted.
+                fetched = try await app.chapterContentPrepared(book: book, chapter: chapter, cache: cache)
             } catch {
                 return
             }
             guard let text = fetched?.text, !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.currentIndex + 1 == target else { return }
-                self.nextChapterText = app.purifiedContent(ChapterContent(chapterURL: chapter.url, text: text), bookID: book.id).text
+                self.nextChapterText = app.purifiedContent(ChapterContent(chapterURL: chapter.url, text: text, cleaned: fetched?.cleaned ?? false), bookID: book.id).text
                 self.nextChapterTextURL = chapter.url
             }
         }
@@ -655,8 +664,27 @@ final class ReaderModel: ObservableObject {
             bookCacheProgress = Double(done + failures) / Double(plan.count)
             await refreshCacheStats()
         }
+        // Clean what was just downloaded, inside the same background window:
+        // an uncleaned cache forces the speech path into a synchronous
+        // whole-chapter AI pass the moment reading crosses into it.
+        var cleaned = 0
+        if app.settings.aiAutoClean, app.settings.ai.isUsable {
+            for index in plan {
+                if Task.isCancelled { break }
+                #if canImport(UIKit)
+                if !keeper.isHolding { break }
+                #endif
+                guard let content = await app.store.loadContent(bookID: book.id, chapterURL: chapters[index].url),
+                      !content.cleaned else { continue }
+                if await app.autoCleanAndSave(content, bookID: book.id) != nil {
+                    cleaned += 1
+                }
+            }
+        }
         if !(done + failures < plan.count) || failures > 0 || done > 0 {
-            showToast(failures == 0 ? "全本缓存完成（\(done) 章）" : "缓存完成，\(failures) 章失败")
+            showToast(failures == 0
+                ? (cleaned > 0 ? "全本缓存完成（\(done) 章，已 AI 清理 \(cleaned) 章）" : "全本缓存完成（\(done) 章）")
+                : "缓存完成，\(failures) 章失败")
         }
     }
 
