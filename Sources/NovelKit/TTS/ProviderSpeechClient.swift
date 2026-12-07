@@ -37,25 +37,25 @@ public struct ProviderSpeechClient: Sendable {
         switch settings.engine {
         case .azure:
             let service = settings.remote.azure
-            let url = URL(string: "https://\(service.region).tts.speech.microsoft.com/cognitiveservices/v1")!
+            let url = URL(string: "https://\(ServiceText.clean(service.region)).tts.speech.microsoft.com/cognitiveservices/v1")!
             request = URLRequest(url: url)
-            request.setValue(service.apiKey, forHTTPHeaderField: "Ocp-Apim-Subscription-Key")
+            request.setValue(ServiceText.clean(service.apiKey), forHTTPHeaderField: "Ocp-Apim-Subscription-Key")
             request.setValue("application/ssml+xml", forHTTPHeaderField: "Content-Type")
             request.setValue("audio-24khz-48kbitrate-mono-mp3", forHTTPHeaderField: "X-Microsoft-OutputFormat")
             request.setValue("NovelReader", forHTTPHeaderField: "User-Agent")
-            request.httpBody = Data(EdgeTTSClient.ssml(text: text, voice: service.voice, rate: settings.rate,
+            request.httpBody = Data(EdgeTTSClient.ssml(text: text, voice: ServiceText.clean(service.voice), rate: settings.rate,
                                                       pitch: settings.pitch, volume: settings.volume).utf8)
         case .doubao:
             let service = settings.remote.doubao
             request = URLRequest(url: URL(string: "https://openspeech.bytedance.com/api/v3/tts/unidirectional/sse")!)
-            request.setValue(service.apiKey, forHTTPHeaderField: "X-Api-Key")
-            request.setValue(service.resourceID, forHTTPHeaderField: "X-Api-Resource-Id")
+            request.setValue(ServiceText.clean(service.apiKey), forHTTPHeaderField: "X-Api-Key")
+            request.setValue(ServiceText.clean(service.resourceID), forHTTPHeaderField: "X-Api-Resource-Id")
             request.setValue(UUID().uuidString, forHTTPHeaderField: "X-Api-Request-Id")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             request.httpBody = try JSONSerialization.data(withJSONObject: [
                 "user": ["uid": "novelreader"],
-                "req_params": ["text": text, "speaker": service.voice,
+                "req_params": ["text": text, "speaker": ServiceText.clean(service.voice),
                                "audio_params": ["format": "mp3", "sample_rate": 24000,
                                                 "speech_rate": max(-50, min(100, Int(((settings.rate / 0.5 - 1) * 100).rounded())))]]
             ])
@@ -64,18 +64,24 @@ public struct ProviderSpeechClient: Sendable {
             guard let url = service.speechURL else { throw ProviderSpeechError.configuration }
             request = URLRequest(url: url)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            if !service.apiKey.isEmpty { request.setValue("Bearer \(service.apiKey)", forHTTPHeaderField: "Authorization") }
+            if !ServiceText.clean(service.apiKey).isEmpty {
+                request.setValue("Bearer \(ServiceText.clean(service.apiKey))", forHTTPHeaderField: "Authorization")
+            }
             request.httpBody = try JSONSerialization.data(withJSONObject: [
-                "model": service.model, "input": text, "voice": service.voice,
+                "model": ServiceText.clean(service.model), "input": text, "voice": ServiceText.clean(service.voice),
                 "response_format": "wav", "speed": max(0.5, min(2, settings.rate / 0.5))
             ])
         case .fishAudio:
             let service = settings.remote.fishAudio
-            let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            // `ServiceText.clean`, not `trimmingCharacters`: a pasted key can
+            // carry a zero-width space, which survives the plain trim and
+            // poisons the Authorization header. See `ServiceText`.
+            let key = ServiceText.clean(service.apiKey)
             guard !key.isEmpty else { throw ProviderSpeechError.configuration }
             request = URLRequest(url: URL(string: "https://api.fish.audio/v1/tts")!)
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            request.setValue(service.model.isEmpty ? "s3-pro-free" : service.model, forHTTPHeaderField: "model")
+            request.setValue(ServiceText.clean(service.model).isEmpty ? "s3-pro-free" : ServiceText.clean(service.model),
+                             forHTTPHeaderField: "model")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             var body: [String: Any] = [
                 "text": text,
@@ -84,7 +90,7 @@ public struct ProviderSpeechClient: Sendable {
                 "chunk_length": 300,
                 "prosody": ["speed": max(0.25, min(4, settings.rate / 0.5)), "volume": 0]
             ]
-            let reference = service.voice.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reference = ServiceText.clean(service.voice)
             if !reference.isEmpty { body["reference_id"] = reference }
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         default: throw ProviderSpeechError.configuration

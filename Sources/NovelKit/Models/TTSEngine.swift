@@ -86,7 +86,9 @@ public struct RemoteTTSSettings: Codable, Hashable, Sendable {
     }
 
     public var speechURL: URL? {
-        var text = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A pasted address can carry a zero-width character, which makes
+        // `URL(string:)` return nil with no hint as to why.
+        var text = ServiceText.clean(baseURL)
         while text.hasSuffix("/") { text.removeLast() }
         guard !text.isEmpty else { return nil }
         if text.hasSuffix("/audio/speech") { return URL(string: text) }
@@ -173,7 +175,7 @@ public enum FishAudioVoiceList {
         pageSize: Int = 30,
         proxy: String = ""
     ) async throws -> [FishAudioModel] {
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = ServiceText.clean(apiKey)
         guard !key.isEmpty else { throw ProviderSpeechError.configuration }
         var seen = Set<String>()
         var models: [FishAudioModel] = []
@@ -245,14 +247,14 @@ public struct SpeechServiceSettings: Codable, Hashable, Sendable {
         self.region = region; self.resourceID = resourceID; self.apiKey = apiKey
     }
     public var speechURL: URL? {
-        var text = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = ServiceText.clean(baseURL)
         while text.hasSuffix("/") { text.removeLast() }
         if !text.hasSuffix("/audio/speech") { text += text.hasSuffix("/v1") ? "/audio/speech" : "/v1/audio/speech" }
         guard let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               url.host != nil, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return nil }
         return url
     }
-    public var hasVoiceAndKey: Bool { !voice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    public var hasVoiceAndKey: Bool { !ServiceText.clean(voice).isEmpty && !ServiceText.clean(apiKey).isEmpty }
     public var validAzureRegion: Bool {
         !region.isEmpty && region.count < 64 && region.unicodeScalars.allSatisfy { (97...122).contains($0.value) || (48...57).contains($0.value) || $0 == "-" }
     }
