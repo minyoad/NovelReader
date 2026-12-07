@@ -31,6 +31,135 @@ public struct ProviderSpeechClient: Sendable {
         return audio
     }
 
+    /// Whether the service answers with audio as it generates, over one
+    /// `Transfer-Encoding: chunked` response.
+    ///
+    /// fish.audio's `POST /v1/tts` does. Its own SDK calls this "HTTP streaming"
+    /// and uses it whenever the text is already in hand — the exact case a
+    /// reader is in. `synthesize` above used `session.data(for:)`, which waits
+    /// for the last byte before returning: the service streamed, this side
+    /// buffered, and the reader waited for the whole chunk regardless. That is
+    /// what made an uncached chapter slow to start and a cached one instant.
+    ///
+    /// Azure, CosyVoice and OpenAI-compatible servers answer the same way — one
+    /// chunked body of audio — so they use the same path. Edge is excluded: it
+    /// already streams over a WebSocket and is handled elsewhere.
+    public static func supportsStreaming(_ engine: TTSEngine) -> Bool {
+        switch engine {
+        case .azure, .doubao, .cosyVoice, .fishAudio, .openAICompatible:
+            return true
+        case .edge, .system:
+            return false
+        }
+    }
+
+    /// The audio container a streaming request produces, as a file extension.
+    ///
+    /// The player chooses its decoder from the extension, and a temporary file
+    /// has no header to sniff, so this has to be right.
+    public static func streamingContainer(_ settings: TTSSettings) -> String {
+        switch settings.engine {
+        case .azure: return "mp3"
+        case .doubao: return "mp3"
+        case .cosyVoice: return "wav"
+        case .fishAudio: return "mp3"
+        case .openAICompatible: return "mp3"
+        case .edge, .system: return "mp3"
+        }
+    }
+
+    /// The container to stream into, or `nil` when this request must be
+    /// fetched whole.
+    ///
+    /// The disk cache always wins when it already has the chunk: a complete
+    /// file plays instantly and costs nothing to fetch, so there is no reason
+    /// to stream it again. Everything else that knows how to stream is allowed
+    /// to.
+    public static func streamingContainerIfAny(_ settings: TTSSettings) -> String? {
+        switch settings.engine {
+        case .system: return nil
+        case .edge, .azure, .doubao, .cosyVoice, .fishAudio, .openAICompatible:
+            return streamingContainer(settings)
+        }
+    }
+
+    /// Synthesizes `text`, handing each playable piece of audio over as it
+    /// arrives instead of returning the whole file.
+    ///
+    /// `onAudio` is called from the task doing the download, possibly many
+    /// times and in order; concatenating every piece gives the same bytes
+    /// `synthesize` would have returned. Callers that want the complete file
+    /// only need to append.
+    ///
+    /// Two body shapes are handled. fish.audio, Azure, CosyVoice and
+    /// OpenAI-compatible servers send raw audio bytes with no framing, which go
+    /// straight through. 豆包 sends Server-Sent Events, where each line carries
+    /// a base64 audio slice and a status code; those are decoded as whole lines
+    /// arrive so a partial line is never misparsed.
+    ///
+    /// Errors surface the same way as `synthesize`, plus `incomplete` when the
+    /// connection closes before any audio arrived.
+    public func stream(
+        text: String,
+        settings: TTSSettings,
+        onAudio: @Sendable (Data) async throws -> Void
+    ) async throws {
+        let request = try Self.request(text: text, settings: settings)
+        let session = SpeechSession.make(proxy: settings.proxy)
+        let (body, _) = try await ResponseChunks.start(session: session, request: request)
+
+        if settings.engine == .doubao {
+            try await Self.streamDoubao(chunks: body, onAudio: onAudio)
+            return
+        }
+
+        var received = 0
+        var pending = Data()
+        for try await piece in body {
+            try Task.checkCancellation()
+            pending.append(piece)
+            received += piece.count
+            guard received <= 64 * 1024 * 1024 else { throw ProviderSpeechError.invalidAudio }
+            // Hand over as soon as something playable has accumulated. The
+            // first hand-off is deliberately eager (the first few KB are enough
+            // for a decoder to start), because waiting for a bigger buffer is
+            // exactly the latency this method exists to remove.
+            if pending.count >= Self.streamFlushBytes(received: received) {
+                try await onAudio(pending)
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        if !pending.isEmpty { try await onAudio(pending) }
+        guard received > 0 else { throw ProviderSpeechError.incomplete }
+    }
+
+    /// How much to gather before handing audio over.
+    ///
+    /// The first piece is tiny: a decoder only needs a frame or two to start,
+    /// and every byte counted here is a delay before the first word. Later
+    /// pieces are larger so the file is not written thousands of times over a
+    /// long chapter.
+    private static func streamFlushBytes(received: Int) -> Int {
+        received < 64 * 1024 ? 4 * 1024 : 32 * 1024
+    }
+
+    /// 豆包's event stream, decoded line by line.
+    ///
+    /// Bytes are accumulated until a newline rather than parsed per chunk: an
+    /// SSE line can be split across reads, and decoding half a base64 payload
+    /// is indistinct from corrupt audio.
+    private static func streamDoubao(
+        chunks: ResponseChunks,
+        onAudio: @Sendable (Data) async throws -> Void
+    ) async throws {
+        var parser = DoubaoStreamParser()
+        for try await piece in chunks {
+            try Task.checkCancellation()
+            try await parser.feed(piece, onAudio: onAudio)
+        }
+        try await parser.finish(onAudio: onAudio)
+    }
+
     static func request(text: String, settings: TTSSettings) throws -> URLRequest {
         guard settings.isRemoteUsable else { throw ProviderSpeechError.configuration }
         var request: URLRequest
