@@ -103,7 +103,24 @@ final class SpeechController: NSObject, ObservableObject {
     /// audio, throw it away and fetch it again when the chunk starts, which is
     /// worse than not prefetching at all. Only the next chunk is kept, so this
     /// never grows past one utterance.
-    private var prefetched: (key: String, audio: Data, boundaries: [EdgeSentenceBoundary])?
+    /// Audio fetched ahead of the chunk playing, keyed by cache key.
+    ///
+    /// Needed even with the disk cache off: otherwise "prefetch" would fetch
+    /// audio, throw it away and fetch it again when the chunk starts, which is
+    /// worse than not prefetching at all.
+    ///
+    /// A dictionary rather than a single slot, because one chunk ahead is not
+    /// enough once the opening chunk is short: an 80-character first chunk is
+    /// roughly fifteen seconds of audio, and a 300-character one after it can
+    /// take longer than that to synthesize. Without a second one ready, the
+    /// reader would start quickly and then stall at the first boundary.
+    ///
+    /// Bounded to `prefetchDepth` entries; the ones furthest ahead are dropped
+    /// first, since they are the least likely to be reached.
+    private var prefetched: [String: (audio: Data, boundaries: [EdgeSentenceBoundary])] = [:]
+
+    /// How many chunks beyond the current one to keep synthesized.
+    private static let prefetchDepth = 3
     /// The next chapter's opening chunk, synthesized while the current chapter
     /// is still playing. Held separately from `prefetched` because it belongs
     /// to a different chapter's chunk list and must not be matched by index.
@@ -336,7 +353,7 @@ final class SpeechController: NSObject, ObservableObject {
         isSpeaking = false
         isPaused = false
         isPreparing = false
-        prefetched = nil
+        prefetched.removeAll()
         // The system UI is cleared only when reading ends for good; a chapter
         // switch keeps it up and the pending play() refreshes the progress.
         if !keepingSession {
@@ -757,12 +774,11 @@ final class SpeechController: NSObject, ObservableObject {
 
         // A prefetched chunk starts instantly; play it without a second trip
         // through the network or the disk cache.
-        if let cached = prefetched, cached.key == key {
-            prefetched = nil
+        if let cached = prefetched[key] {
+            prefetched[key] = nil
             beginPlayback(audio: cached.audio, boundaries: cached.boundaries, chunkIndex: index, fromSentence: sentence)
             return
         }
-        prefetched = nil
 
         // A new chapter's first chunk can already be synthesized if the reader
         // handed over at a boundary we prepared for. Check it before asking the
@@ -996,10 +1012,23 @@ final class SpeechController: NSObject, ObservableObject {
 
     /// Synthesizes the following chunk while the current one plays, so a
     /// chapter does not stutter between groups of sentences.
+    /// Synthesizes the chunks after `index`, up to `prefetchDepth` ahead.
+    ///
+    /// Called when playback starts, and again after each chunk begins, so the
+    /// window slides along with the reader rather than being filled once.
     private func prefetchNextChunk(after index: Int) {
-        let next = index + 1
-        guard chunks.indices.contains(next), prefetchTasks[next] == nil else { return }
+        for offset in 1...Self.prefetchDepth {
+            let next = index + offset
+            guard chunks.indices.contains(next), prefetchTasks[next] == nil else { continue }
+            startPrefetch(at: next)
+        }
+        // Drop anything that has fallen behind the playhead: a chunk already
+        // played, or one the reader skipped past. Held audio is expensive
+        // memory and this is the only place it is pruned while reading.
+        prunePrefetched(before: index, within: index + Self.prefetchDepth)
+    }
 
+    private func startPrefetch(at next: Int) {
         let chunk = chunks[next]
         let key = cacheKey(for: chunk)
         let settings = self.settings
@@ -1013,12 +1042,30 @@ final class SpeechController: NSObject, ObservableObject {
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                // Only keep it if the reader has not moved on in the meantime;
-                // otherwise this would pin a chunk that may never be played.
-                guard let self, self.currentChunkIndex + 1 == next else { return }
-                self.prefetched = (key: key, audio: result.audio, boundaries: result.boundaries)
+                // Keep it if it is still ahead of the reader and inside the
+                // window. The check is on the index, not on "is this the very
+                // next one": several prefetches now run at once and only some
+                // of them will still be wanted.
+                guard let self,
+                      next > self.currentChunkIndex,
+                      next <= self.currentChunkIndex + Self.prefetchDepth else { return }
+                self.prefetched[key] = (audio: result.audio, boundaries: result.boundaries)
             }
         }
+    }
+
+    /// Releases prefetch results that are behind `index` or past `limit`.
+    ///
+    /// Keyed by cache key rather than index, so this rebuilds the set of keys
+    /// still wanted and drops the rest. Called with a small window, so the cost
+    /// is a handful of string hashes per chunk.
+    private func prunePrefetched(before index: Int, within limit: Int) {
+        guard !prefetched.isEmpty else { return }
+        var keep = Set<String>()
+        for i in max(0, index + 1)...max(0, min(chunks.count - 1, limit)) where chunks.indices.contains(i) {
+            keep.insert(cacheKey(for: chunks[i]))
+        }
+        prefetched = prefetched.filter { keep.contains($0.key) }
     }
 
     /// Whether a held look-ahead cannot be used for the queue that was just

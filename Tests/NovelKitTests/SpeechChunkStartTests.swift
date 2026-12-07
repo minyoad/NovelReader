@@ -8,13 +8,29 @@ import Testing
 /// begin at sentence 75. Playing it from 0 re-read 75 through 79 and — worse —
 /// reported sentence 75 as the current one, which dragged the reader back a
 /// page the instant reading started.
+///
+/// The chunking below asks for a normal-sized opening chunk on purpose. These
+/// tests are about seeking *inside* a chunk, and the production first chunk is
+/// now deliberately tiny so playback can start quickly — which would leave
+/// sentence 80 near a chunk boundary and make the behaviour they check
+/// unreachable. Seeking is unchanged either way.
 @Suite("Speech starts partway into its chunk")
 struct SpeechChunkStartTests {
 
     static func chunk(containing sentence: Int, in sentences: [String]) -> SpeechChunk? {
-        SpeechChunker.sentenceChunks(sentences).first {
+        Self.chunks(sentences).first {
             sentence >= $0.sentenceStart && sentence < $0.sentenceStart + $0.sentenceCount
         }
+    }
+
+    /// Normal-sized opening chunk: the seek logic under test does not depend on
+    /// the first-chunk speed optimisation.
+    static func chunks(_ sentences: [String]) -> [SpeechChunk] {
+        SpeechChunker.sentenceChunks(
+            sentences,
+            maxCharacters: SpeechChunker.maxCharacters,
+            firstChunkCharacters: SpeechChunker.maxCharacters
+        )
     }
 
     @Test("a chunk that holds the requested sentence starts earlier than it")
