@@ -203,7 +203,8 @@ public struct EdgeTTSClient: Sendable {
         rate: Double = 0.5,
         pitch: Double = 1.0,
         volume: Double = 1.0,
-        proxy: String = ""
+        proxy: String = "",
+        onAudio: (@Sendable (Data) async throws -> Void)? = nil
     ) async throws -> EdgeSpeech {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw EdgeTTSError.noAudio }
@@ -218,11 +219,15 @@ public struct EdgeTTSClient: Sendable {
                     pitch: pitch,
                     volume: volume,
                     endpoint: endpoint,
-                    proxy: proxy
+                    proxy: proxy,
+                    onAudio: onAudio
                 )
                 Self.remember(endpoint)
                 return speech
             } catch let error as EdgeTTSError where error.isRetryable {
+                // A retry on another host re-sends the text from the start, so
+                // it is only safe when nothing has been played yet. The caller
+                // guarantees that by not passing `onAudio` once audio began.
                 failures.append(Self.describe(error, host: endpoint.host))
                 continue
             }
@@ -247,7 +252,8 @@ public struct EdgeTTSClient: Sendable {
         pitch: Double,
         volume: Double,
         endpoint: Endpoint,
-        proxy: String = ""
+        proxy: String = "",
+        onAudio: (@Sendable (Data) async throws -> Void)? = nil
     ) async throws -> EdgeSpeech {
         let token = EdgeToken.generate()
         let connectionID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -293,6 +299,13 @@ public struct EdgeTTSClient: Sendable {
                 switch message {
                 case .data(let data):
                     if let chunk = Self.audioPayload(fromBinary: data) {
+                        if let onAudio {
+                            // Streaming caller: the chunk is playable right
+                            // now. Hand it over and keep only a tail so the
+                            // returned value still carries the full audio for
+                            // the caller that wants a file.
+                            try await onAudio(chunk)
+                        }
                         audio.append(chunk)
                         receivedAudio = true
                     }

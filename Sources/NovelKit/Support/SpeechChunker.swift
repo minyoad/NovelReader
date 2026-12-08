@@ -28,6 +28,25 @@ public enum SpeechChunker {
     /// chapter can start playing before it has finished synthesizing.
     public static let maxCharacters = 300
 
+    /// The first chunk of a chapter, for engines that return a whole request at
+    /// once.
+    ///
+    /// 300 characters is between one and two minutes of speech. An engine like
+    /// fish.audio or Azure synthesizes the *entire* request before responding —
+    /// there is no partial audio — so the reader waits for all of it before the
+    /// first word. Measured on device: a cached chapter starts instantly, an
+    /// uncached one takes tens of seconds. The cache was never the problem; the
+    /// first request was simply far too big to wait for.
+    ///
+    /// A short opening chunk gets audio going quickly. The chunks after it use
+    /// the normal size, because once playback has started the next one is
+    /// fetched while this one plays, and larger chunks mean fewer gaps and
+    /// fewer requests.
+    ///
+    /// Around two sentences: long enough to not sound chopped up, short enough
+    /// that a first request is a couple of seconds of synthesis.
+    public static let firstChunkCharacters = 80
+
     /// Splits `text` into chunks that each end on a sentence boundary where
     /// possible.
     ///
@@ -51,11 +70,19 @@ public enum SpeechChunker {
     /// Grouping by whole sentences (rather than by character count) keeps the
     /// service's per-sentence timings aligned with the reader's sentence list,
     /// so highlighting stays correct without any duration guessing.
+    ///
+    /// `firstChunkCharacters` makes the opening chunk smaller than the rest —
+    /// see its comment for why an engine that answers in one piece needs that.
+    /// Pass the same value as `maxCharacters` to disable it.
     public static func sentenceChunks(
         _ sentences: [String],
-        maxCharacters: Int = maxCharacters
+        maxCharacters: Int = maxCharacters,
+        firstChunkCharacters: Int = firstChunkCharacters
     ) -> [SpeechChunk] {
         let limit = max(maxCharacters, 20)
+        // Never larger than a normal chunk: a small first chunk is a speed
+        // optimisation, not a reason to make the opening bigger than the rest.
+        let firstLimit = max(20, min(firstChunkCharacters, limit))
         var result: [SpeechChunk] = []
         var buffer: [String] = []
         var length = 0
@@ -78,7 +105,10 @@ public enum SpeechChunker {
         for sentence in sentences {
             let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            if !buffer.isEmpty && length + trimmed.count > limit {
+            // The limit in force is the smaller one until the first chunk is
+            // closed, which is exactly how many chunks already exist.
+            let activeLimit = result.isEmpty ? firstLimit : limit
+            if !buffer.isEmpty && length + trimmed.count > activeLimit {
                 flush()
             }
             buffer.append(trimmed)

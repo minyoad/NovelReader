@@ -80,6 +80,14 @@ final class SpeechController: NSObject, ObservableObject {
     private var chunks: [SpeechChunk] = []
     private var currentChunkIndex = 0
     private var audioPlayer: AVAudioPlayer?
+    /// Plays a chunk whose audio is still arriving. Mutually exclusive with
+    /// `audioPlayer`: a chunk either came from the disk cache (complete, so
+    /// `AVAudioPlayer` is fastest) or from the network (partial, so it needs
+    /// `AVPlayer` reading a growing file).
+    private var streamingPlayer: StreamingAudioPlayer?
+    /// The growing copy of the chunk being streamed, kept so it can be written
+    /// to the speech cache once complete.
+    private var streamingAudio = Data()
     private var progressTimer: Timer?
     private var loadTask: Task<Void, Never>?
     private var prefetchTasks: [Int: Task<Void, Never>] = [:]
@@ -106,7 +114,24 @@ final class SpeechController: NSObject, ObservableObject {
     /// audio, throw it away and fetch it again when the chunk starts, which is
     /// worse than not prefetching at all. Only the next chunk is kept, so this
     /// never grows past one utterance.
-    private var prefetched: (key: String, audio: Data, boundaries: [EdgeSentenceBoundary])?
+    /// Audio fetched ahead of the chunk playing, keyed by cache key.
+    ///
+    /// Needed even with the disk cache off: otherwise "prefetch" would fetch
+    /// audio, throw it away and fetch it again when the chunk starts, which is
+    /// worse than not prefetching at all.
+    ///
+    /// A dictionary rather than a single slot, because one chunk ahead is not
+    /// enough once the opening chunk is short: an 80-character first chunk is
+    /// roughly fifteen seconds of audio, and a 300-character one after it can
+    /// take longer than that to synthesize. Without a second one ready, the
+    /// reader would start quickly and then stall at the first boundary.
+    ///
+    /// Bounded to `prefetchDepth` entries; the ones furthest ahead are dropped
+    /// first, since they are the least likely to be reached.
+    private var prefetched: [String: (audio: Data, boundaries: [EdgeSentenceBoundary])] = [:]
+
+    /// How many chunks beyond the current one to keep synthesized.
+    private static let prefetchDepth = 3
     /// The next chapter's opening chunk, synthesized while the current chapter
     /// is still playing. Held separately from `prefetched` because it belongs
     /// to a different chapter's chunk list and must not be matched by index.
@@ -194,13 +219,17 @@ final class SpeechController: NSObject, ObservableObject {
         let onlyTuning = settings.engine == self.settings.engine
             && settings.remote == self.settings.remote
             && settings.voiceIdentifier == self.settings.voiceIdentifier
-        if onlyTuning, isSpeaking, let player = audioPlayer, player.isPlaying {
+        // Either player counts: streaming engines use `streamingPlayer`, the
+        // buffered ones `audioPlayer`, and a tuning change must not interrupt
+        // whichever is currently making sound.
+        let playerIsPlaying = audioPlayer?.isPlaying == true || streamingPlayer?.isPlaying == true
+        if onlyTuning, isSpeaking, playerIsPlaying {
             self.settings = settings
             // Drop ahead-of-time work made for the old speed; the next chunk
             // and the next chapter will be re-planned from the new settings.
             prefetchTasks.values.forEach { $0.cancel() }
             prefetchTasks.removeAll()
-            prefetched = nil
+            prefetched.removeAll()
             prefetchNextChapterTask?.cancel()
             prefetchNextChapterTask = nil
             prefetchedNextChapter = nil
@@ -315,6 +344,8 @@ final class SpeechController: NSObject, ObservableObject {
                 isPreparing = false
             } else if let player = audioPlayer, player.isPlaying {
                 player.pause()
+            } else if let player = streamingPlayer, player.isPlaying {
+                player.pause()
             } else {
                 return
             }
@@ -357,12 +388,13 @@ final class SpeechController: NSObject, ObservableObject {
         }
         audioPlayer?.stop()
         audioPlayer = nil
+        stopStreamingPlayer()
         progressTimer?.invalidate()
         progressTimer = nil
         isSpeaking = false
         isPaused = false
         isPreparing = false
-        prefetched = nil
+        prefetched.removeAll()
         pendingTuningSettings = nil
         // The system UI is cleared only when reading ends for good; a chapter
         // switch keeps it up and the pending play() refreshes the progress.
@@ -419,6 +451,7 @@ final class SpeechController: NSObject, ObservableObject {
         prefetchNextChapterTask = nil
         audioPlayer?.stop()
         audioPlayer = nil
+        stopStreamingPlayer()
         progressTimer?.invalidate()
         progressTimer = nil
         currentIndex = index
@@ -558,12 +591,7 @@ final class SpeechController: NSObject, ObservableObject {
             chunks = []
             return
         }
-        // fish.audio generates audio token by token, so a 300-character chunk
-        // can take twenty seconds before the first sound. A much shorter chunk
-        // starts playback far sooner; the cost is more requests, which the
-        // prefetch chain hides once reading is under way.
-        let limit = settings.engine == .fishAudio ? 110 : SpeechChunker.maxCharacters
-        chunks = SpeechChunker.sentenceChunks(sentences, maxCharacters: limit)
+        chunks = SpeechChunker.sentenceChunks(sentences)
     }
 
     /// Rebuilds the mapping used for the system progress bar.
@@ -618,6 +646,17 @@ final class SpeechController: NSObject, ObservableObject {
             isPaused = false
             isSpeaking = true
             startProgressTimer()
+            return
+        }
+        if let player = streamingPlayer, isPaused {
+            // Resuming a streamed chunk: the download finished while paused or
+            // is still running, but the player already holds what it needs.
+            activateSession()
+            player.play()
+            isPaused = false
+            isSpeaking = true
+            startProgressTimer()
+            publishNowPlaying()
             return
         }
         guard let index = chunkIndex(containing: currentIndex) else { return }
@@ -777,6 +816,7 @@ final class SpeechController: NSObject, ObservableObject {
         loadTask?.cancel()
         audioPlayer?.stop()
         audioPlayer = nil
+        stopStreamingPlayer()
         progressTimer?.invalidate()
         progressTimer = nil
 
@@ -795,12 +835,11 @@ final class SpeechController: NSObject, ObservableObject {
 
         // A prefetched chunk starts instantly; play it without a second trip
         // through the network or the disk cache.
-        if let cached = prefetched, cached.key == key {
-            prefetched = nil
+        if let cached = prefetched[key] {
+            prefetched[key] = nil
             beginPlayback(audio: cached.audio, boundaries: cached.boundaries, chunkIndex: index, fromSentence: sentence)
             return
         }
-        prefetched = nil
 
         // A new chapter's first chunk can already be synthesized if the reader
         // handed over at a boundary we prepared for. Check it before asking the
@@ -811,8 +850,19 @@ final class SpeechController: NSObject, ObservableObject {
             return
         }
 
+        // Nothing cached: ask whether the engine can start sending before it
+        // has finished. If it can, playback begins on the first piece instead
+        // of after the last one.
+        let streaming = Self.streamingEngine(settings: settings)
         loadTask = Task { [weak self] in
             do {
+                if let streaming {
+                    try await self?.streamChunk(
+                        chunk, key: key, settings: settings, store: store,
+                        chunkIndex: index, fromSentence: sentence, streaming: streaming
+                    )
+                    return
+                }
                 let audio = try await self?.fetchChunkWithRetry(
                     chunk, key: key, settings: settings, store: store, chunkIndex: index
                 )
@@ -832,6 +882,213 @@ final class SpeechController: NSObject, ObservableObject {
                 self.fail(error)
             }
         }
+    }
+
+    /// Which engines can start playback before the whole chunk has arrived.
+    ///
+    /// The disk cache always wins when it has the chunk: a complete file plays
+    /// instantly and costs nothing to fetch.
+    nonisolated static func streamingEngine(settings: TTSSettings) -> String? {
+        ProviderSpeechClient.streamingContainerIfAny(settings)
+    }
+
+    /// Downloads a chunk while playing it.
+    ///
+    /// The first piece of audio starts the player immediately; the rest are
+    /// appended to the same temporary file. Once the download finishes the
+    /// complete audio is written to the speech cache under the same key a
+    /// non-streaming fetch would use, so replaying the chapter later is instant
+    /// exactly as before.
+    private func streamChunk(
+        _ chunk: SpeechChunk,
+        key: String,
+        settings: TTSSettings,
+        store: LibraryStore?,
+        chunkIndex index: Int,
+        fromSentence sentence: Int,
+        streaming container: String
+    ) async throws {
+        // The disk cache comes first, always, and before anything is opened.
+        // A complete file loads into `AVAudioPlayer` instantly and costs no
+        // request at all, which is strictly better than streaming one that is
+        // already saved. Checking it here rather than only on the non-streaming
+        // path is what keeps "a chapter you have listened to starts at once"
+        // true after streaming was introduced: without it every replay went
+        // back to the network and the cache only grew.
+        if settings.cacheEnabled, let store, let cached = await store.loadSpeech(key: key) {
+            guard !Task.isCancelled else { return }
+            await store.touchSpeech(key: key)
+            let cachedBoundaries = await store.loadSpeechBoundaries(key: key)
+            beginPlayback(
+                audio: cached, boundaries: cachedBoundaries,
+                chunkIndex: index, fromSentence: sentence
+            )
+            Self.log.debug("chunk \(index) 命中朗读缓存")
+            return
+        }
+
+        guard let player = try? StreamingAudioPlayer(containerHint: container) else {
+            // No player (unexpected): fall back to the whole-file path rather
+            // than failing.
+            let audio = try await fetchChunkWithRetry(
+                chunk, key: key, settings: settings, store: store, chunkIndex: index
+            )
+            guard !Task.isCancelled else { return }
+            beginPlayback(audio: audio.audio, boundaries: audio.boundaries, chunkIndex: index, fromSentence: sentence)
+            return
+        }
+
+        streamingPlayer = player
+        streamingAudio = Data()
+        var started = false
+        var boundaries: [EdgeSentenceBoundary] = []
+
+        player.onFinish = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.streamingPlayer === player else { return }
+                player.cleanup()
+                self.streamingPlayer = nil
+                self.progressTimer?.invalidate()
+                self.progressTimer = nil
+                self.advanceRemote()
+            }
+        }
+        player.onFailure = { [weak self] error in
+            Task { @MainActor in
+                guard let self, self.streamingPlayer === player else { return }
+                self.fail(error)
+            }
+        }
+
+        // Started once enough audio is on disk to keep the player busy for a
+        // moment. Starting on the very first bytes makes AVPlayer hit the end of
+        // a file that is still being written, and it does not always recover
+        // from that cleanly. ~24 KB of 48 kbps MP3 is roughly four seconds of
+        // speech, so this costs far less than waiting for the whole chunk.
+        var queuedBytes = 0
+        let startupBytes = 24 * 1024
+
+        func startIfNeeded(force: Bool = false) {
+            guard !started else { return }
+            // Nothing to play means nothing to start; `finishWriting` on an
+            // empty file would only make a player that immediately fails.
+            guard queuedBytes > 0 else { return }
+            guard force || queuedBytes >= startupBytes else { return }
+            started = true
+            attachStreamingPlayback(player, chunkIndex: index, fromSentence: sentence)
+        }
+
+        do {
+            var attempt = 0
+            while true {
+                try Task.checkCancellation()
+                do {
+                    if settings.engine == .edge {
+                        let result = try await EdgeTTSClient().synthesize(
+                            text: chunk.text,
+                            voice: settings.remote.edgeVoice,
+                            rate: settings.rate,
+                            pitch: settings.pitch,
+                            volume: settings.volume,
+                            proxy: settings.proxy,
+                            onAudio: { [weak self, player] piece in
+                                await MainActor.run {
+                                    guard let self, self.streamingPlayer === player else { return }
+                                    player.append(piece)
+                                    self.streamingAudio.append(piece)
+                                    queuedBytes += piece.count
+                                    startIfNeeded()
+                                    if started { player.play() }
+                                }
+                            }
+                        )
+                        boundaries = result.boundaries
+                    } else {
+                        try await ProviderSpeechClient().stream(text: chunk.text, settings: settings) { [weak self, player] piece in
+                            await MainActor.run {
+                                guard let self, self.streamingPlayer === player else { return }
+                                player.append(piece)
+                                self.streamingAudio.append(piece)
+                                queuedBytes += piece.count
+                                startIfNeeded()
+                                if started { player.play() }
+                            }
+                        }
+                    }
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Retry exactly as the whole-file path does, so a tunnel is
+                    // still waited out. Only before audio started: once the
+                    // listener has heard something, a reconnect would restart
+                    // the chunk from its first word and sound like a rewind.
+                    if started || SpeechRetryRules.isPermanent(error) {
+                        throw error
+                    }
+                    attempt += 1
+                    let delay = SpeechRetryRules.retryDelay(afterFailure: attempt)
+                    Self.log.info("chunk \(index) 流式第 \(attempt) 次失败，\(delay)ms 后重试: \(String(describing: error), privacy: .public)")
+                    markWaitingForNetwork(chunkIndex: index, attempt: attempt)
+                    try await Self.wait(for: delay, orUntil: Self.networkRecovery)
+                }
+            }
+        } catch is CancellationError {
+            player.stop()
+            if streamingPlayer === player { streamingPlayer = nil }
+            throw CancellationError()
+        } catch {
+            if started, !streamingAudio.isEmpty {
+                Self.log.info("chunk \(index) 流式拉取中断，已有 \(self.streamingAudio.count) 字节")
+            }
+            player.stop()
+            if streamingPlayer === player { streamingPlayer = nil }
+            throw error
+        }
+
+        // A short chunk may have finished before it reached the startup buffer.
+        // Start it now: everything is on disk, so there is nothing left to wait
+        // for.
+        startIfNeeded(force: true)
+        guard started else { throw ProviderSpeechError.incomplete }
+        player.finishWriting()
+        currentChunkBoundaries = boundaries
+
+        if settings.cacheEnabled, let store, !streamingAudio.isEmpty {
+            let limit = Int64(settings.cacheLimitMB) * 1024 * 1024
+            let audio = streamingAudio
+            await store.saveSpeech(audio, key: key, limitBytes: limit)
+            await store.saveSpeechBoundaries(boundaries, key: key)
+        }
+    }
+
+    /// Points the controller at a streaming player that is already playing.
+    private func attachStreamingPlayback(
+        _ player: StreamingAudioPlayer,
+        chunkIndex index: Int,
+        fromSentence sentence: Int
+    ) {
+        guard chunks.indices.contains(index) else { return }
+        activateSession()
+        grace.end()
+        audioPlayer = nil
+        let chunk = chunks[index]
+        if sentence > chunk.sentenceStart {
+            let start = seekTime(forSentence: sentence, chunk: chunk, duration: player.duration)
+            if start > 0 { player.seek(to: start) }
+        }
+        isPreparing = false
+        isSpeaking = true
+        isPaused = false
+        startProgressTimer()
+        publishNowPlaying()
+        Self.log.info("chunk \(index) 流式开播（已收到 \(self.streamingAudio.count) 字节）")
+    }
+
+    private func stopStreamingPlayer() {
+        streamingPlayer?.stop()
+        streamingPlayer = nil
+        streamingAudio = Data()
     }
 
     /// Fetches the audio for one chunk, from the cache when possible.
@@ -949,12 +1206,23 @@ final class SpeechController: NSObject, ObservableObject {
     }
 
     private func updateHighlight() {
-        guard let player = audioPlayer, player.isPlaying else { return }
-        let elapsed = player.currentTime
+        let elapsed: Double
+        let duration: Double
+        if let player = audioPlayer {
+            guard player.isPlaying else { return }
+            elapsed = player.currentTime
+            duration = player.duration
+        } else if let player = streamingPlayer {
+            guard player.isPlaying else { return }
+            elapsed = player.currentTime
+            duration = player.duration
+        } else {
+            return
+        }
         let chunk = chunks.indices.contains(currentChunkIndex) ? chunks[currentChunkIndex] : nil
         guard let chunk else { return }
 
-        let offsetInChunk = sentenceOffset(at: elapsed, chunk: chunk, duration: player.duration)
+        let offsetInChunk = sentenceOffset(at: elapsed, chunk: chunk, duration: duration)
         // Never report a position before the sentence playback started from:
         // the chunk's audio starts at its own first sentence, not the one the
         // reader asked for.
@@ -1040,10 +1308,23 @@ final class SpeechController: NSObject, ObservableObject {
 
     /// Synthesizes the following chunk while the current one plays, so a
     /// chapter does not stutter between groups of sentences.
+    /// Synthesizes the chunks after `index`, up to `prefetchDepth` ahead.
+    ///
+    /// Called when playback starts, and again after each chunk begins, so the
+    /// window slides along with the reader rather than being filled once.
     private func prefetchNextChunk(after index: Int) {
-        let next = index + 1
-        guard chunks.indices.contains(next), prefetchTasks[next] == nil else { return }
+        for offset in 1...Self.prefetchDepth {
+            let next = index + offset
+            guard chunks.indices.contains(next), prefetchTasks[next] == nil else { continue }
+            startPrefetch(at: next)
+        }
+        // Drop anything that has fallen behind the playhead: a chunk already
+        // played, or one the reader skipped past. Held audio is expensive
+        // memory and this is the only place it is pruned while reading.
+        prunePrefetched(before: index, within: index + Self.prefetchDepth)
+    }
 
+    private func startPrefetch(at next: Int) {
         let chunk = chunks[next]
         let key = cacheKey(for: chunk)
         let settings = self.settings
@@ -1057,12 +1338,30 @@ final class SpeechController: NSObject, ObservableObject {
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                // Only keep it if the reader has not moved on in the meantime;
-                // otherwise this would pin a chunk that may never be played.
-                guard let self, self.currentChunkIndex + 1 == next else { return }
-                self.prefetched = (key: key, audio: result.audio, boundaries: result.boundaries)
+                // Keep it if it is still ahead of the reader and inside the
+                // window. The check is on the index, not on "is this the very
+                // next one": several prefetches now run at once and only some
+                // of them will still be wanted.
+                guard let self,
+                      next > self.currentChunkIndex,
+                      next <= self.currentChunkIndex + Self.prefetchDepth else { return }
+                self.prefetched[key] = (audio: result.audio, boundaries: result.boundaries)
             }
         }
+    }
+
+    /// Releases prefetch results that are behind `index` or past `limit`.
+    ///
+    /// Keyed by cache key rather than index, so this rebuilds the set of keys
+    /// still wanted and drops the rest. Called with a small window, so the cost
+    /// is a handful of string hashes per chunk.
+    private func prunePrefetched(before index: Int, within limit: Int) {
+        guard !prefetched.isEmpty else { return }
+        var keep = Set<String>()
+        for i in max(0, index + 1)...max(0, min(chunks.count - 1, limit)) where chunks.indices.contains(i) {
+            keep.insert(cacheKey(for: chunks[i]))
+        }
+        prefetched = prefetched.filter { keep.contains($0.key) }
     }
 
     /// Whether a held look-ahead cannot be used for the queue that was just
@@ -1140,6 +1439,9 @@ final class SpeechController: NSObject, ObservableObject {
         isSpeaking = false
         isPaused = false
         isPreparing = false
+        // A streamed chunk can be mid-playback when the download under it dies.
+        // Stopping it here is what makes "reading stopped" actually mean it.
+        stopStreamingPlayer()
         progressTimer?.invalidate()
         progressTimer = nil
         grace.end()
@@ -1182,6 +1484,7 @@ final class SpeechController: NSObject, ObservableObject {
             guard wasPlaying else {
                 audioPlayer?.stop()
                 audioPlayer = nil
+                stopStreamingPlayer()
                 onSentenceChange?(currentIndex)
                 return
             }
@@ -1190,6 +1493,11 @@ final class SpeechController: NSObject, ObservableObject {
             // instead, which keeps "next sentence" instant.
             if index == currentChunkIndex, let player = audioPlayer {
                 player.currentTime = seekTime(forSentence: currentIndex, chunk: chunks[index], duration: player.duration)
+                player.play()
+                isSpeaking = true
+                startProgressTimer()
+            } else if index == currentChunkIndex, let player = streamingPlayer {
+                player.seek(to: seekTime(forSentence: currentIndex, chunk: chunks[index], duration: player.duration))
                 player.play()
                 isSpeaking = true
                 startProgressTimer()
