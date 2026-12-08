@@ -76,18 +76,19 @@ public struct ProviderSpeechClient: Sendable {
     /// to stream it again. Everything else that knows how to stream is allowed
     /// to.
     public static func streamingContainerIfAny(_ settings: TTSSettings) -> String? {
+        // Streaming playback points AVPlayerItem at a temporary file that is
+        // still being written. On device AVPlayer opens that empty file at once,
+        // decides the format is unrecognizable (AVFoundationErrorDomain -11849),
+        // and never recovers: silence, while the watchdog keeps seeking the
+        // dead player and the highlight jumps back and forth. Confirmed with
+        // both fish.audio and Edge. The whole-file AVAudioPlayer(data:) path
+        // plays the very same bytes reliably, so route every engine through it.
+        // The streaming machinery stays compiled but unused; deleting this
+        // early return re-enables it once the player can be created only after
+        // enough bytes have landed on disk.
         switch settings.engine {
-        case .system: return nil
-        // fish.audio's /v1/tts is nominally chunked, but in practice it answers
-        // only after the whole chunk has been generated (measured: ~7s for a
-        // short chunk). Streaming it means AVPlayer parses the still-empty
-        // temp file and fails with AVErrorFileFormatNotRecognized (-11849):
-        // the progress advances but no sound ever comes out. There is no
-        // time-to-first-audio win either, so keep fish.audio on the whole-file
-        // AVAudioPlayer path, which is known to play the same bytes correctly.
-        case .fishAudio: return nil
-        case .edge, .azure, .doubao, .cosyVoice, .openAICompatible:
-            return streamingContainer(settings)
+        case .system, .fishAudio, .edge, .azure, .doubao, .cosyVoice, .openAICompatible:
+            return nil
         }
     }
 

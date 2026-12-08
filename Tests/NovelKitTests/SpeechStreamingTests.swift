@@ -48,17 +48,16 @@ struct SpeechStreamingTests {
         #expect(ProviderSpeechClient.streamingContainer(configured(.cosyVoice)) == "wav")
     }
 
-    @Test("流式判断只看引擎，缓存与否由调用方先查——顺序不能反")
+    @Test("所有引擎都走整体播放：流式读空临时文件会在设备上无声且进度乱跳")
     func streamingIsEngineLevel() {
-        // 这条测试约束一个顺序：流式判断本身不查缓存，因此调用方必须先查
-        // 磁盘缓存再决定是否请求。曾经漏掉这一步，结果是缓存只写不读。
-        for engine in [TTSEngine.edge, .azure, .doubao, .cosyVoice, .openAICompatible] {
-            #expect(ProviderSpeechClient.streamingContainerIfAny(configured(engine)) != nil,
-                    "\(engine) 应当可以流式，缓存命中由调用方拦截")
+        // AVPlayerItem 指向还在写入的临时文件时，设备上会立刻判定格式错误
+        // （AVFoundationErrorDomain -11849），之后再也不恢复：无声，且 watchdog
+        // 反复 seek 让高亮前后乱跳。fish.audio 与 Edge 都已实测中招。整体播放
+        // （AVAudioPlayer(data:)）播同样的字节可靠，因此所有引擎统一不走流式。
+        for engine in TTSEngine.allCases where engine != .system {
+            #expect(ProviderSpeechClient.streamingContainerIfAny(configured(engine)) == nil,
+                    "\(engine) 不应走流式播放路径")
         }
-        // fish.audio 整体合成完才吐音频，流式没有首声收益，且 AVPlayer 读空临时
-        // 文件会报 -11849 导致无声，因此明确不走流式。
-        #expect(ProviderSpeechClient.streamingContainerIfAny(configured(.fishAudio)) == nil)
         #expect(ProviderSpeechClient.streamingContainerIfAny(TTSSettings(engine: .system)) == nil)
     }
 
@@ -68,7 +67,7 @@ struct SpeechStreamingTests {
         settings.cacheEnabled = true
         #expect(ProviderSpeechClient.streamingContainerIfAny(settings) == nil)
         #expect(ProviderSpeechClient.streamingContainerIfAny(configured(.fishAudio)) == nil)
-        #expect(ProviderSpeechClient.streamingContainerIfAny(configured(.edge)) == "mp3")
+        #expect(ProviderSpeechClient.streamingContainerIfAny(configured(.edge)) == nil)
     }
 
     @Test("豆包按 SSE 逐行解析，半行不会当成音频")

@@ -21,7 +21,7 @@
          it, which is the only way to confirm an over-the-air reinstall actually
          landed when the bundle id (and so the icon) never changes. -->
     <key>CFBundleVersion</key>
-    <string>20261208.8</string>
+    <string>20261208.9</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UIBackgroundModes</key>
