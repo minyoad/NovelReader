@@ -67,7 +67,7 @@ public enum TextPurification {
             if aborted { warnings.append("规则 \(index + 1) 处理超时或输出过长，已跳过") }
             else { text = output as String }
         }
-        return TextPurificationResult(text: text, warnings: warnings)
+        return TextPurificationResult(text: warnings.isEmpty ? text : input, warnings: warnings)
     }
 }
 

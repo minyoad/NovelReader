@@ -174,9 +174,10 @@ struct ReaderView: View {
         // material on a dark page. `forcedScheme` is nil while following the
         // system, so that mode keeps reacting to the phone.
         .tint(theme.accent)
+        .overlay(alignment: .top) { StorageWarningBanner() }
         .preferredColorScheme(forcedScheme)
         .onChange(of: app.purificationSettings(for: model.book.id)) { _, _ in
-            model.refreshPurification()
+            Task { await model.refreshPurification() }
         }
         .onAppear { model.beginReadingSession() }
         .task { await model.start() }

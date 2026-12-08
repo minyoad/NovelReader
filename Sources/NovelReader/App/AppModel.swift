@@ -172,6 +172,14 @@ final class AppModel: ObservableObject {
     /// Guards against a second run when the root view's task fires again.
     private var didBootstrap = false
 
+    @Published private(set) var bookDeletions: [BookDeletion] = []
+    @Published var storageWarning: String?
+    @Published private(set) var purificationWarnings: [UUID: String] = [:]
+    @Published private(set) var cleanupStatus: [UUID: String] = [:]
+    private let chapterRequests = ChapterRequestPool()
+    private let purificationProcessor = TextPurificationProcessor()
+    private var storageObservation: Task<Void, Never>?
+
     @Published private(set) var textPurification: [String: TextPurificationSettings] = [:]
 
     func purificationSettings(for bookID: UUID) -> TextPurificationSettings {
@@ -184,9 +192,13 @@ final class AppModel: ObservableObject {
         Task { await store.saveTextPurification(snapshot) }
     }
 
-    func purifiedContent(_ content: ChapterContent, bookID: UUID) -> ChapterContent {
+    func purifiedContent(_ content: ChapterContent, bookID: UUID) async -> ChapterContent {
+        let rules = purificationSettings(for: bookID)
+        let processed = await purificationProcessor.process(content.text, settings: rules)
+        guard rules == purificationSettings(for: bookID) else { return await purifiedContent(content, bookID: bookID) }
+        purificationWarnings[bookID] = processed.warnings.isEmpty ? nil : processed.warnings.joined(separator: "\n")
         var result = content
-        result.text = TextPurification.apply(content.text, settings: purificationSettings(for: bookID)).text
+        result.text = processed.text
         return result
     }
 
@@ -207,7 +219,16 @@ final class AppModel: ObservableObject {
         // carries the API keys so the first launch is not blocked by disk IO.
         _settings = Published(initialValue: loaded)
         self.client = HTTPClient(settings: loaded.network)
+        storageObservation = Task { [weak self] in
+            let events = await store.failureEvents()
+            for await failure in events {
+                guard !Task.isCancelled else { return }
+                self?.storageWarning = failure.localizedDescription
+            }
+        }
     }
+
+    deinit { storageObservation?.cancel() }
 
     var engine: SourceEngine {
         SourceEngine(client: client) { [weak self] message in
@@ -236,6 +257,7 @@ final class AppModel: ObservableObject {
         settings = loaded
         client = HTTPClient(settings: loaded.network)
         textPurification = await store.loadTextPurification()
+        bookDeletions = await store.loadBookDeletions()
         books = await store.loadBooks()
         let waiting = await store.loadSyncProgressAdvances()
         pendingProgressAdvances = Dictionary(waiting.filter { advance in
@@ -513,7 +535,8 @@ final class AppModel: ObservableObject {
         books[index].progress.updatedAt = Date()
         books[index].lastReadAt = Date()
         let snapshot = books
-        Task { await store.saveBooks(snapshot) }
+        let snapshotRevision = ProcessInfo.processInfo.systemUptime
+        Task { await store.saveBooks(snapshot, revision: snapshotRevision) }
         return books[index]
     }
 
@@ -593,11 +616,16 @@ final class AppModel: ObservableObject {
         )
         let booksBeforeSync = books
         // Finish an in-memory progress update before the service snapshots disk.
-        await store.saveBooks(booksBeforeSync)
+        guard await store.saveBookDeletions(bookDeletions), await store.saveBooks(booksBeforeSync) else {
+            return .failed("本地数据未能保存，已停止同步以保护现有数据")
+        }
         do {
             let result = try await service.run()
             if result.downloaded {
                 var downloadedBooks = await store.loadBooks()
+                bookDeletions = BookDeletion.merge(bookDeletions, await store.loadBookDeletions())
+                downloadedBooks = BookDeletion.keeping(downloadedBooks, deletions: bookDeletions, sources: sources + (await store.loadSources()))
+                await store.saveBookDeletions(bookDeletions)
                 let downloadedSources = await store.loadSources()
                 let downloadedSubscriptions = await store.loadSubscriptions()
                 let liveBooks = books
@@ -639,7 +667,8 @@ final class AppModel: ObservableObject {
                 sources = downloadedSources
                 subscriptions = downloadedSubscriptions
                 let snapshot = books
-                await store.saveBooks(snapshot)
+                let snapshotRevision = ProcessInfo.processInfo.systemUptime
+                await store.saveBooks(snapshot, revision: snapshotRevision)
                 // The other device's deletions are now this device's too, so a
                 // pin can point at a source that is gone.
                 prunePinnedSources()
@@ -1908,13 +1937,19 @@ final class AppModel: ObservableObject {
             return existing
         }
 
+        for index in bookDeletions.indices where bookDeletions[index].matches(book, sources: sources) {
+            if !bookDeletions[index].readdedIDs.contains(book.id) { bookDeletions[index].readdedIDs.append(book.id) }
+        }
+        let deletionSnapshot = bookDeletions
         books.append(book)
         let snapshot = books
+        let snapshotRevision = ProcessInfo.processInfo.systemUptime
         let chapterSnapshot = chapters
         let bookID = book.id
         let shouldCacheAll = settings.cache.autoCacheOnAdd && !book.detailURL.hasPrefix("local://")
         Task {
-            await store.saveBooks(snapshot)
+            guard await store.saveBookDeletions(deletionSnapshot) else { return }
+            await store.saveBooks(snapshot, revision: snapshotRevision)
             await store.saveChapters(chapterSnapshot, bookID: bookID)
         }
         if shouldCacheAll {
@@ -1992,14 +2027,19 @@ final class AppModel: ObservableObject {
         )
     }
 
-    func removeFromShelf(_ book: Book) {
+    func removeFromShelf(_ book: Book, synchronize: Bool = false) {
+        if synchronize {
+            bookDeletions = BookDeletion.merge(bookDeletions, [BookDeletion(book: book, sources: sources)])
+        }
+        let deletions = bookDeletions
         pendingProgressAdvances[book.id] = nil
         persistPendingSyncProgress()
         if preferredSyncJumpBookID == book.id { preferredSyncJumpBookID = nil }
         books.removeAll { $0.id == book.id }
         let snapshot = books
+        let snapshotRevision = ProcessInfo.processInfo.systemUptime
         Task {
-            await store.saveBooks(snapshot)
+            guard await store.saveBookDeletions(deletions), await store.saveBooks(snapshot, revision: snapshotRevision) else { return }
             await store.clearChapterCache(bookID: book.id)
         }
     }
@@ -2033,7 +2073,8 @@ final class AppModel: ObservableObject {
         books[index].progress = progress
         books[index].lastReadAt = Date()
         let snapshot = books
-        Task { await store.saveBooks(snapshot) }
+        let snapshotRevision = ProcessInfo.processInfo.systemUptime
+        Task { await store.saveBooks(snapshot, revision: snapshotRevision) }
     }
 
     // MARK: - Reading
@@ -2070,6 +2111,23 @@ final class AppModel: ObservableObject {
             }
             await store.deleteContent(bookID: book.id, chapterURL: chapter.url)
         }
+        let key = "\(book.id)|\(book.sourceID)|\(chapter.url)|\(cache)"
+        let store = self.store
+        return try await chapterRequests.value(key: key) { [weak self] in
+            guard let self else { throw CancellationError() }
+            if cache, let cached = await store.loadContent(bookID: book.id, chapterURL: chapter.url) { return cached }
+            let revision = await store.contentRevision(bookID: book.id, chapterURL: chapter.url)
+            let content = try await self.downloadChapterContent(book: book, chapter: chapter)
+            try Task.checkCancellation()
+            if cache, !(await store.saveContent(content, bookID: book.id, ifRevision: revision)) {
+                if let latest = await store.loadContent(bookID: book.id, chapterURL: chapter.url) { return latest }
+                if await store.contentRevision(bookID: book.id, chapterURL: chapter.url) != revision { throw CancellationError() }
+            }
+            return content
+        }
+    }
+
+    private func downloadChapterContent(book: Book, chapter: Chapter) async throws -> ChapterContent {
         let content: ChapterContent
         if chapter.url.hasPrefix("local://") {
             let index = chapter.index
@@ -2082,9 +2140,6 @@ final class AppModel: ObservableObject {
                 throw SourceError.notFound("书源已被删除")
             }
             content = try await engine.fetchContent(book: book, chapter: chapter, source: source)
-        }
-        if cache {
-            await store.saveContent(content, bookID: book.id)
         }
         return content
     }
@@ -2161,21 +2216,10 @@ final class AppModel: ObservableObject {
             let chapter = chapters[chapterIndex]
             guard !chapter.url.hasPrefix("local://") else { continue }
             do {
-                let raw: ChapterContent
-                if let cached = await store.loadContent(bookID: book.id, chapterURL: chapter.url) {
-                    raw = cached
-                } else {
-                    raw = try await engine.fetchContent(book: book, chapter: chapter, source: source)
-                }
-                // Write the body first, cleaned or not: the reader's own
-                // prefetch reads from the same files, and a page turn that
-                // lands mid-clean should still find the chapter downloaded.
-                await store.saveContent(raw, bookID: book.id)
+                let raw = try await chapterContent(book: book, chapter: chapter)
                 await MainActor.run { onChapterCached?(chapterIndex) }
                 if Task.isCancelled { return }
-                if let cleaned = await autoClean(raw, bookID: book.id) {
-                    await store.saveContent(cleaned, bookID: book.id)
-                }
+                _ = await autoCleanAndSave(raw, bookID: book.id)
             } catch {
                 // One unreachable chapter must not stop the rest of the queue.
                 continue
@@ -2214,7 +2258,7 @@ final class AppModel: ObservableObject {
         let chunks = AutoCleanup.chunks(for: content.text, limit: limit)
         guard !chunks.isEmpty else { return nil }
         let system = AIPrompt.systemPrompt(for: .stripAds)
-        let client = AIClient(configuration: settings.ai)
+        let client = AIClient(configuration: settings.ai, priority: .background)
         do {
             // Indexed results: the reply order must be the chapter order, not
             // the order in which the requests happened to finish.
@@ -2232,10 +2276,11 @@ final class AppModel: ObservableObject {
             let cleaned = replies.compactMap { $0 }
             let text = AutoCleanup.reassemble(chunks: chunks, cleaned: cleaned)
             let finalText = TextProcessing.cleanupChapterText(text)
-            guard finalText != content.text,
-                  !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                cleanupStatus[bookID] = "AI 未返回可用正文，保留原文"
                 return nil
             }
+            cleanupStatus[bookID] = finalText == content.text ? "未发现需要移除的内容" : "已完成去广告"
             return ChapterContent(
                 chapterURL: content.chapterURL,
                 text: finalText,
@@ -2243,6 +2288,7 @@ final class AppModel: ObservableObject {
                 originalText: content.originalText ?? content.text
             )
         } catch {
+            cleanupStatus[bookID] = error is CancellationError ? "已取消，保留原文" : "去广告失败，保留原文：\(error.localizedDescription)"
             return nil
         }
     }
@@ -2255,8 +2301,17 @@ final class AppModel: ObservableObject {
     /// Returns the cleaned content, or nil when the pass changed nothing or
     /// failed — the cached original stays either way.
     func autoCleanAndSave(_ content: ChapterContent, bookID: UUID) async -> ChapterContent? {
-        guard let cleaned = await autoClean(content, bookID: bookID) else { return nil }
-        await store.saveContent(cleaned, bookID: bookID)
+        let revision = await store.contentRevision(bookID: bookID, chapterURL: content.chapterURL)
+        guard let current = await store.loadContent(bookID: bookID, chapterURL: content.chapterURL),
+              current.text == content.text, current.cleaned == content.cleaned, current.originalText == content.originalText else {
+            cleanupStatus[bookID] = "正文已更新，跳过过期整理任务"
+            return nil
+        }
+        guard let cleaned = await autoClean(content, bookID: bookID), !Task.isCancelled else { return nil }
+        guard await store.saveContent(cleaned, bookID: bookID, ifRevision: revision) else {
+            cleanupStatus[bookID] = "正文已更新，放弃过期整理结果"
+            return nil
+        }
         return cleaned
     }
 
@@ -2424,7 +2479,8 @@ final class AppModel: ObservableObject {
 
         books[index] = updated
         let snapshot = books
-        await store.saveBooks(snapshot)
+        let snapshotRevision = ProcessInfo.processInfo.systemUptime
+        await store.saveBooks(snapshot, revision: snapshotRevision)
         // Cached bodies are keyed by the old site's chapter URLs; leaving them
         // behind wastes space and confuses anything that matches by URL.
         await store.clearChapterCache(bookID: updated.id)

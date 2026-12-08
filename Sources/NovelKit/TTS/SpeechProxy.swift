@@ -105,11 +105,24 @@ public enum SpeechSession {
         return session
     }
 
+    private nonisolated(unsafe) static var boundedSessions: [String: BoundedDataSession] = [:]
+    public static func bounded(proxy: String, maximumBytes: Int) -> BoundedDataSession {
+        let configuration = make(proxy: proxy).configuration
+        configuration.timeoutIntervalForResource = 120
+        let key = "\(SpeechProxy(proxy)?.displayName ?? "direct")|\(maximumBytes)"
+        lock.lock(); defer { lock.unlock() }
+        if let session = boundedSessions[key] { return session }
+        let session = BoundedDataSession(configuration: configuration, maximumBytes: maximumBytes)
+        boundedSessions[key] = session
+        return session
+    }
+
     /// Drops cached sessions, e.g. when the proxy is cleared.
     public static func reset() {
         lock.lock()
         defer { lock.unlock() }
         sessions.values.forEach { $0.invalidateAndCancel() }
         sessions.removeAll()
+        boundedSessions.removeAll()
     }
 }

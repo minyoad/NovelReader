@@ -86,9 +86,9 @@ public actor SyncService {
         // Read the potentially slow network first; progress saved while it is
         // pending must be part of the local merge snapshot.
         let remoteData = try await transport.read()
-        let localBooks = await store.loadBooks()
-        let localSources = await store.loadSources()
-        let localSubscriptions = await store.loadSubscriptions()
+        let localBooks = try await store.loadBooksChecked()
+        let localSources = try await store.loadSourcesChecked()
+        let localSubscriptions = try await store.loadSubscriptionsChecked()
         let local = SyncPayload(
             updatedAt: Date(),
             deviceID: deviceID,
@@ -96,7 +96,8 @@ public actor SyncService {
             sources: localSources,
             subscriptions: localSubscriptions,
             endpoint: endpoint,
-            ai: ai
+            ai: ai,
+            deletedBooks: try await store.loadBookDeletionsChecked()
         )
 
         var remote: SyncPayload?
@@ -132,7 +133,6 @@ public actor SyncService {
         }
 
         let outcome = SyncMerge.merge(local: local, remote: remote)
-        let advances = SyncProgressAdvance.detect(local: localBooks, merged: outcome.books)
 
         // Upload whenever anything differs from the remote file, so the other
         // device sees the union on its next run. A plain progress advance on
@@ -149,46 +149,27 @@ public actor SyncService {
                 sources: outcome.sources,
                 subscriptions: outcome.subscriptions,
                 endpoint: outcome.endpoint,
-                ai: outcome.ai
+                ai: outcome.ai,
+                deletedBooks: outcome.deletedBooks
             )
             try await upload(merged)
             uploadedAt = now
         }
 
-        // A failed upload must not silently consume the remote progress: the
-        // next successful run still needs to report the advance to the UI.
-        let waiting = await store.loadSyncProgressAdvances()
-        var pending = Dictionary(waiting.filter { advance in
-            outcome.books.contains {
-                $0.id == advance.id && $0.sourceID == advance.remoteBook.sourceID
-                    && $0.progress == advance.remoteBook.progress
-            }
-        }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for var advance in advances {
-            advance.localProgress = waiting.first { $0.id == advance.id }?.localProgress ?? advance.localProgress
-            pending[advance.id] = advance
-        }
-        // Save the question before the adopted position, so a background sync
-        // followed by process termination still asks before resuming remotely.
-        await store.saveSyncProgressAdvances(Array(pending.values))
-        if outcome.localChanged {
-            await store.saveBooks(outcome.books)
-            await store.saveSources(outcome.sources)
-            await store.saveSubscriptions(outcome.subscriptions)
-        }
+        let committed = try await store.commitSync(outcome)
 
         return Result(
             uploaded: needsUpload,
-            downloaded: outcome.localChanged,
-            booksAfter: outcome.books.count,
-            sourcesAfter: outcome.sources.count,
+            downloaded: outcome.localChanged || committed.outcome.localChanged,
+            booksAfter: committed.outcome.books.count,
+            sourcesAfter: committed.outcome.sources.count,
             // The time of the file that is now on the server: this device's own
             // upload, or the remote file it merged from. Reporting a fresh
             // `Date()` here would drift from the file by the upload's latency,
             // and a later sync compares against it to decide whether the file
             // has been written by someone else since.
             remoteUpdatedAt: uploadedAt ?? remote.updatedAt,
-            progressAdvances: advances,
+            progressAdvances: committed.advances,
             endpoint: outcome.endpoint,
             ai: outcome.ai
         )
@@ -297,7 +278,8 @@ public actor SyncService {
         // not force a re-upload just to restate what is already there.
         let remoteAI = remote.ai
         let aiMatches = (remoteAI == nil && outcome.ai == nil) || remoteAI == outcome.ai
-        return remoteBooks == outcome.books
+        return Set(remote.deletedBooks ?? []) == Set(outcome.deletedBooks)
+            && remoteBooks == outcome.books
             && remoteSources == outcome.sources
             && remoteSubscriptions == outcome.subscriptions
             && aiMatches

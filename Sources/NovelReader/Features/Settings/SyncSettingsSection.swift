@@ -28,6 +28,8 @@ struct SyncSettingsSection: View {
             Toggle("启用同步", isOn: sync.enabled.animation())
 
             if sync.wrappedValue.enabled {
+                Text("同步格式已升级为 v2，参与同步的设备需要更新到支持 v2 的版本。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Picker("方式", selection: sync.backend) {
                     ForEach(SyncBackend.allCases) { backend in
                         Text(backend.displayName).tag(backend)

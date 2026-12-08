@@ -28,16 +28,18 @@ public enum AIError: LocalizedError {
 
 /// Minimal OpenAI-compatible chat client. Works with OpenAI, DeepSeek, Kimi,
 /// GLM, SiliconFlow and any local server that speaks `/v1/chat/completions`.
-public struct AIClient {
+public struct AIClient: Sendable {
     public var configuration: AIConfiguration
-    private let session: URLSession
+    private let session: BoundedDataSession
+    private let priority: AIRequestScheduler.Priority
 
-    public init(configuration: AIConfiguration) {
+    public init(configuration: AIConfiguration, priority: AIRequestScheduler.Priority = .foreground) {
+        self.priority = priority
         self.configuration = configuration
         let sessionConfiguration = URLSessionConfiguration.default
         sessionConfiguration.timeoutIntervalForRequest = configuration.timeout
         sessionConfiguration.timeoutIntervalForResource = configuration.timeout + 30
-        self.session = URLSession(configuration: sessionConfiguration)
+        self.session = BoundedDataSession(configuration: sessionConfiguration, maximumBytes: 8 * 1024 * 1024)
     }
 
     public func chat(system: String, user: String) async throws -> String {
@@ -48,6 +50,12 @@ public struct AIClient {
     }
 
     public func chat(messages: [ChatMessage]) async throws -> String {
+        try await AIRequestScheduler.shared.run(priority: priority) {
+            try await performChat(messages: messages)
+        }
+    }
+
+    private func performChat(messages: [ChatMessage]) async throws -> String {
         guard configuration.isUsable else { throw AIError.notConfigured }
         guard let url = configuration.chatCompletionsURL else { throw AIError.invalidURL(configuration.baseURL) }
 

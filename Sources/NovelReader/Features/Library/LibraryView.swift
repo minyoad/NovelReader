@@ -17,6 +17,8 @@ struct LibraryView: View {
     @State private var detailBook: Book?
     @State private var purificationBook: Book?
     @State private var pendingRemoval: Book?
+    @State private var removalChoice: Book?
+    @State private var synchronizeRemoval = false
     @State private var recentProgress: ShelfReadingProgress?
 
     var body: some View {
@@ -66,7 +68,7 @@ struct LibraryView: View {
                                             Label("文本净化", systemImage: "line.3.horizontal.decrease.circle")
                                         }
                                         Button(role: .destructive) {
-                                            stageRemoval(book)
+                                            removalChoice = book
                                         } label: {
                                             Label("移出书架", systemImage: "trash")
                                         }
@@ -87,6 +89,15 @@ struct LibraryView: View {
                     Button { app.isSearching = true } label: { Image(systemName: "magnifyingglass") }
                         .accessibilityLabel("搜索书籍")
                 }
+            }
+            .confirmationDialog("选择移除范围", isPresented: Binding(get: { removalChoice != nil }, set: { if !$0 { removalChoice = nil } }), titleVisibility: .visible) {
+                if let book = removalChoice {
+                    Button("从同步书架移除", role: .destructive) { stageRemoval(book, synchronize: true); removalChoice = nil }
+                    Button("仅从本机移除") { stageRemoval(book, synchronize: false); removalChoice = nil }
+                }
+                Button("取消", role: .cancel) { removalChoice = nil }
+            } message: {
+                Text("同步移除会在其他设备下次同步时生效。仅本机移除的书籍可能在下次同步时重新出现。移除后仍可撤销。")
             }
             .safeAreaInset(edge: .bottom) {
                 if let removed = pendingRemoval {
@@ -154,15 +165,16 @@ struct LibraryView: View {
             var length: Int?
             if chapters.indices.contains(book.progress.chapterIndex),
                let content = await app.store.loadContent(bookID: book.id, chapterURL: chapters[book.progress.chapterIndex].url) {
-                length = app.purifiedContent(content, bookID: book.id).text.count
+                length = await app.purifiedContent(content, bookID: book.id).text.count
             }
             guard !Task.isCancelled else { return }
             recentProgress = ShelfReadingProgress(progress: book.progress, chapterCount: chapters.count, textLength: length)
         }
     }
 
-    private func stageRemoval(_ book: Book) {
+    private func stageRemoval(_ book: Book, synchronize: Bool) {
         commitRemoval()
+        synchronizeRemoval = synchronize
         pendingRemoval = book
     }
 
@@ -171,7 +183,7 @@ struct LibraryView: View {
         pendingRemoval = nil
         // Stage only the visible removal during the undo window. The original
         // record and chapter cache remain intact until this commit.
-        app.removeFromShelf(book)
+        app.removeFromShelf(book, synchronize: synchronizeRemoval)
     }
 
     /// A sentence naming the books whose source a refresh removed, or nil.
@@ -258,7 +270,7 @@ private struct BookCard: View {
             var length: Int?
             if chapters.indices.contains(book.progress.chapterIndex),
                let content = await app.store.loadContent(bookID: book.id, chapterURL: chapters[book.progress.chapterIndex].url) {
-                length = app.purifiedContent(content, bookID: book.id).text.count
+                length = await app.purifiedContent(content, bookID: book.id).text.count
             }
             guard !Task.isCancelled else { return }
             progress = ShelfReadingProgress(progress: book.progress, chapterCount: chapters.count, textLength: length)

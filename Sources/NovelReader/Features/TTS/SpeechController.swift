@@ -722,14 +722,14 @@ final class SpeechController: NSObject, ObservableObject {
                 // A rejected token or an empty body fails identically every
                 // time; waiting will not fix either. Everything else — a reset
                 // socket, a timeout, a handover — is worth waiting out.
-                if SpeechRetryRules.isPermanent(error) {
+                if !SpeechRetryRules.shouldRetry(error, failures: attempt + 1) {
                     Self.log.error("chunk \(chunkIndex) 失败且重试无用（第 \(attempt + 1) 次）: \(String(describing: error), privacy: .public)")
                     throw error
                 }
 
                 attempt += 1
                 lastError = error
-                let delay = SpeechRetryRules.retryDelay(afterFailure: attempt)
+                let delay = SpeechRetryRules.retryDelay(for: error, afterFailure: attempt)
                 Self.log.info(
                     "chunk \(chunkIndex) 第 \(attempt) 次失败，\(delay)ms 后重试: \(String(describing: error), privacy: .public)"
                 )
@@ -1023,11 +1023,11 @@ final class SpeechController: NSObject, ObservableObject {
                     // still waited out. Only before audio started: once the
                     // listener has heard something, a reconnect would restart
                     // the chunk from its first word and sound like a rewind.
-                    if started || SpeechRetryRules.isPermanent(error) {
+                    if started || !SpeechRetryRules.shouldRetry(error, failures: attempt + 1) {
                         throw error
                     }
                     attempt += 1
-                    let delay = SpeechRetryRules.retryDelay(afterFailure: attempt)
+                    let delay = SpeechRetryRules.retryDelay(for: error, afterFailure: attempt)
                     Self.log.info("chunk \(index) 流式第 \(attempt) 次失败，\(delay)ms 后重试: \(String(describing: error), privacy: .public)")
                     markWaitingForNetwork(chunkIndex: index, attempt: attempt)
                     try await Self.wait(for: delay, orUntil: Self.networkRecovery)
@@ -1101,54 +1101,7 @@ final class SpeechController: NSObject, ObservableObject {
         settings: TTSSettings,
         store: LibraryStore?
     ) async throws -> (audio: Data, boundaries: [EdgeSentenceBoundary]) {
-        if settings.cacheEnabled, let store, let cached = await store.loadSpeech(key: key) {
-            await store.touchSpeech(key: key)
-            // Timings survive the round trip, so a second listen highlights
-            // exactly like the first instead of falling back to an estimate.
-            let boundaries = await store.loadSpeechBoundaries(key: key)
-            return (cached, boundaries)
-        }
-
-        var audio: Data
-        var boundaries: [EdgeSentenceBoundary] = []
-
-        switch settings.engine {
-        case .system:
-            throw EdgeTTSError.noAudio
-        case .edge:
-            let result = try await EdgeTTSClient().synthesize(
-                text: chunk.text,
-                voice: settings.remote.edgeVoice,
-                rate: settings.rate,
-                pitch: settings.pitch,
-                volume: settings.volume,
-                proxy: settings.proxy
-            )
-            audio = result.audio
-            boundaries = result.boundaries
-        case .azure, .doubao, .cosyVoice, .fishAudio:
-            let started = Date()
-            audio = try await ProviderSpeechClient().synthesize(text: chunk.text, settings: settings)
-            // Kept at debug: useful when a slow model makes start-up feel
-            // broken, but too chatty for a normal listening session.
-            Self.log.debug(
-                "\(settings.engine.rawValue, privacy: .public) 合成 \(audio.count) B, 耗时 \(Int(-started.timeIntervalSinceNow * 1000))ms, 文本 \(chunk.text.count) 字"
-            )
-        case .openAICompatible:
-            audio = try await OpenAISpeechClient().synthesize(
-                text: chunk.text,
-                settings: settings.remote,
-                rate: settings.rate,
-                proxy: settings.proxy
-            )
-        }
-
-        if settings.cacheEnabled, let store, !audio.isEmpty {
-            let limit = Int64(settings.cacheLimitMB) * 1024 * 1024
-            await store.saveSpeech(audio, key: key, limitBytes: limit)
-            await store.saveSpeechBoundaries(boundaries, key: key)
-        }
-        return (audio, boundaries)
+        try await SpeechAudioRepository.audio(for: chunk, key: key, settings: settings, store: store)
     }
 
     private func beginPlayback(
@@ -1298,9 +1251,9 @@ final class SpeechController: NSObject, ObservableObject {
             } catch is CancellationError {
                 return nil
             } catch {
-                if SpeechRetryRules.isPermanent(error) { return nil }
+                if !SpeechRetryRules.shouldRetry(error, failures: attempt + 1) { return nil }
                 guard attempt < 3 else { return nil }
-                try? await Task.sleep(for: .milliseconds(SpeechRetryRules.retryDelay(afterFailure: attempt)))
+                try? await Task.sleep(for: .milliseconds(SpeechRetryRules.retryDelay(for: error, afterFailure: attempt)))
             }
         }
         return nil

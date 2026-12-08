@@ -67,7 +67,7 @@ public struct OpenAISpeechClient: Sendable {
         )
         request.httpBody = try JSONEncoder().encode(body)
 
-        let (data, response) = try await SpeechSession.make(proxy: proxy).data(for: request)
+        let (data, response) = try await SpeechSession.bounded(proxy: proxy, maximumBytes: 32 * 1024 * 1024).data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw OpenAISpeechError.http(http.statusCode, String(decoding: data.prefix(400), as: UTF8.self))
         }

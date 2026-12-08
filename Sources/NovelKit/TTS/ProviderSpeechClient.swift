@@ -20,7 +20,7 @@ public struct ProviderSpeechClient: Sendable {
     public init() {}
     public func synthesize(text: String, settings: TTSSettings) async throws -> Data {
         let request = try Self.request(text: text, settings: settings)
-        let session = SpeechSession.make(proxy: settings.proxy)
+        let session = SpeechSession.bounded(proxy: settings.proxy, maximumBytes: 64 * 1024 * 1024)
         let (data, response) = try await session.data(for: request)
         try Task.checkCancellation()
         guard let response = response as? HTTPURLResponse else { throw ProviderSpeechError.invalidAudio }

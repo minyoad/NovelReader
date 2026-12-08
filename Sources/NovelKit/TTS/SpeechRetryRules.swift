@@ -35,6 +35,14 @@ public enum SpeechRetryRules {
     public static func isPermanent(_ error: Error) -> Bool {
         if case EdgeTTSError.tokenRejected = error { return true }
         if case EdgeTTSError.noAudio = error { return true }
+        if error is BoundedResponseError { return true }
+        if let custom = error as? OpenAISpeechError {
+            switch custom {
+            case .invalidURL, .missingModel, .emptyAudio: return true
+            case .http(let status, _): return (400...499).contains(status) && status != 408 && status != 429
+            }
+        }
+        if let url = error as? URLError, [.badURL, .unsupportedURL, .userAuthenticationRequired].contains(url.code) { return true }
         if let provider = error as? ProviderSpeechError {
             switch provider {
             case .configuration, .invalidAudio: return true
@@ -45,4 +53,20 @@ public enum SpeechRetryRules {
         }
         return false
     }
+    /// Transport outages may wait for connectivity indefinitely. Online server
+    /// failures have a finite budget; a new user attempt starts a fresh budget.
+    public static func shouldRetry(_ error: Error, failures: Int) -> Bool {
+        guard !isPermanent(error) else { return false }
+        if error is URLError { return true }
+        return failures < 8
+    }
+    public static func retryDelay(for error: Error, afterFailure attempt: Int) -> Int {
+        let limited: Bool
+        switch error {
+        case ProviderSpeechError.http(429), OpenAISpeechError.http(429, _): limited = true
+        default: limited = false
+        }
+        return limited ? min(120_000, 15_000 * (1 << min(max(attempt - 1, 0), 3))) : retryDelay(afterFailure: attempt)
+    }
+
 }

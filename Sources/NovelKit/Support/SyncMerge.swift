@@ -37,7 +37,9 @@ public struct SyncPayload: Codable, Sendable, Equatable {
     /// `SyncedAISettings` for what is in it and why.
     public var ai: SyncedAISettings?
 
-    public static let currentVersion = 1
+    public var deletedBooks: [BookDeletion]?
+
+    public static let currentVersion = 2
 
     public init(
         version: Int = SyncPayload.currentVersion,
@@ -47,7 +49,8 @@ public struct SyncPayload: Codable, Sendable, Equatable {
         sources: [BookSource],
         subscriptions: [SourceSubscription]? = nil,
         endpoint: SyncEndpoint? = nil,
-        ai: SyncedAISettings? = nil
+        ai: SyncedAISettings? = nil,
+        deletedBooks: [BookDeletion]? = nil
     ) {
         self.version = version
         self.updatedAt = updatedAt
@@ -57,10 +60,11 @@ public struct SyncPayload: Codable, Sendable, Equatable {
         self.subscriptions = subscriptions
         self.endpoint = endpoint
         self.ai = ai
+        self.deletedBooks = deletedBooks
     }
 
     /// Whether this file is from a version this build understands.
-    public var isSupported: Bool { version <= SyncPayload.currentVersion }
+    public var isSupported: Bool { version >= 1 && version <= SyncPayload.currentVersion }
 }
 
 /// Merges two payloads. Pure, so the rules are testable without a network.
@@ -68,6 +72,7 @@ public enum SyncMerge {
 
     /// Result of a merge.
     public struct Outcome: Sendable, Equatable {
+        public var deletedBooks: [BookDeletion] = []
         public var books: [Book]
         public var sources: [BookSource]
         public var subscriptions: [SourceSubscription]
@@ -116,6 +121,19 @@ public enum SyncMerge {
     ///   a coherent set of rules; half of one and half of another matches
     ///   neither site.
     public static func merge(local: SyncPayload, remote: SyncPayload) -> Outcome {
+        let deletions = BookDeletion.merge(local.deletedBooks ?? [], remote.deletedBooks ?? [])
+        let sources = local.sources + remote.sources
+        var activeLocal = local, activeRemote = remote
+        activeLocal.books = BookDeletion.keeping(local.books, deletions: deletions, sources: sources)
+        activeRemote.books = BookDeletion.keeping(remote.books, deletions: deletions, sources: sources)
+        var result = mergeActive(local: activeLocal, remote: activeRemote)
+        result.deletedBooks = deletions
+        result.localChanged = result.localChanged || activeLocal.books.count != local.books.count
+            || Set(deletions) != Set(local.deletedBooks ?? [])
+        return result
+    }
+
+    private static func mergeActive(local: SyncPayload, remote: SyncPayload) -> Outcome {
         var changed = false
 
         // Sources: remote fills gaps, and replaces an existing source only when

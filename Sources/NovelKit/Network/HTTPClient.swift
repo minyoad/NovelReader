@@ -87,6 +87,7 @@ public final class HTTPClient: @unchecked Sendable {
     public var settings: NetworkSettings
 
     private let session: URLSession
+    private let boundedSession: BoundedDataSession?
     private let lock = NSLock()
     private let maximumRetries: Int?
     private let maximumResponseBytes: Int?
@@ -106,6 +107,7 @@ public final class HTTPClient: @unchecked Sendable {
         configuration.httpCookieAcceptPolicy = .always
         configuration.httpAdditionalHeaders = ["Accept-Language": "zh-CN,zh;q=0.9"]
         self.session = URLSession(configuration: configuration)
+        self.boundedSession = maximumResponseBytes.map { BoundedDataSession(configuration: configuration, maximumBytes: $0) }
     }
 
     public func update(settings: NetworkSettings) {
@@ -174,7 +176,8 @@ public final class HTTPClient: @unchecked Sendable {
 
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.data(for: urlRequest)
+            if let boundedSession { (data, response) = try await boundedSession.data(for: urlRequest) }
+            else { (data, response) = try await session.data(for: urlRequest) }
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             throw HTTPError.transport(error.localizedDescription)

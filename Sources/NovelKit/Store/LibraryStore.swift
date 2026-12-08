@@ -13,6 +13,42 @@ public actor LibraryStore {
     static let speechTrimInterval = 20
     private var speechWritesSinceTrim = 0
 
+    private var storageFailures: [String: StorageFailure] = [:]
+    private var observers: [UUID: AsyncStream<StorageFailure>.Continuation] = [:]
+    private var contentVersions: [String: Int] = [:]
+    private var bookEpochs: [UUID: Int] = [:]
+    private var lastBookSnapshotRevision = -Double.infinity
+    private var sourceSnapshot: [BookSource]?
+
+    public func failureEvents() -> AsyncStream<StorageFailure> {
+        let id = UUID()
+        return AsyncStream(bufferingPolicy: .bufferingNewest(8)) { continuation in
+            observers[id] = continuation
+            for failure in storageFailures.values { continuation.yield(failure) }
+            continuation.onTermination = { [weak self] _ in Task { await self?.removeObserver(id) } }
+        }
+    }
+    private func removeObserver(_ id: UUID) { observers[id] = nil }
+    private func report(_ failure: StorageFailure) {
+        storageFailures[failure.path] = failure
+        for observer in observers.values { observer.yield(failure) }
+    }
+    private func critical(_ path: String) -> Bool {
+        ["books.json", "sources.json", "settings.json", "subscriptions.json", "text-purification.json", "sync-progress-advances.json", "book-deletions.json"].contains(path)
+    }
+    private func checked<T: Decodable>(_ type: T.Type, path: String, fallback: T) throws -> T {
+        if let value = read(type, from: path) { return value }
+        if let failure = storageFailures[path] { throw failure }
+        return fallback
+    }
+    public func loadBooksChecked() throws -> [Book] { try checked([Book].self, path: "books.json", fallback: []) }
+    public func loadSourcesChecked() throws -> [BookSource] {
+        let value = try checked([BookSource].self, path: "sources.json", fallback: [])
+        sourceSnapshot = value
+        return value
+    }
+    public func loadSubscriptionsChecked() throws -> [SourceSubscription] { try checked([SourceSubscription].self, path: "subscriptions.json", fallback: []) }
+
     public init(directory: URL? = nil) {
         let base = directory ?? LibraryStore.defaultDirectory()
         self.directory = base
@@ -45,11 +81,25 @@ public actor LibraryStore {
 
     // MARK: - Books
 
+    public func loadBookDeletions() -> [BookDeletion] {
+        read([BookDeletion].self, from: "book-deletions.json") ?? []
+    }
+    public func loadBookDeletionsChecked() throws -> [BookDeletion] {
+        try checked([BookDeletion].self, path: "book-deletions.json", fallback: [])
+    }
+    @discardableResult
+    public func saveBookDeletions(_ entries: [BookDeletion]) -> Bool {
+        // A local removal during an upload must survive an older merge result.
+        let merged = BookDeletion.merge(loadBookDeletions(), entries)
+        return write(merged, to: "book-deletions.json")
+    }
+
     public func loadTextPurification() -> [String: TextPurificationSettings] {
         read([String: TextPurificationSettings].self, from: "text-purification.json") ?? [:]
     }
 
-    public func saveTextPurification(_ settings: [String: TextPurificationSettings]) {
+    @discardableResult
+    public func saveTextPurification(_ settings: [String: TextPurificationSettings]) -> Bool {
         write(settings, to: "text-purification.json")
     }
 
@@ -57,8 +107,48 @@ public actor LibraryStore {
         read([Book].self, from: "books.json") ?? []
     }
 
-    public func saveBooks(_ books: [Book]) {
-        write(books, to: "books.json")
+    @discardableResult
+    public func saveBooks(_ books: [Book], revision: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard revision >= lastBookSnapshotRevision else { return true }
+        guard let deletions = try? loadBookDeletionsChecked() else { return false }
+        // Progress saves must not decode a potentially large source catalogue
+        // on every page/sentence. Source mutations keep this snapshot current.
+        let active = deletions.isEmpty ? books : BookDeletion.keeping(books, deletions: deletions, sources: sourceSnapshot ?? loadSources())
+        guard write(active, to: "books.json") else { return false }
+        lastBookSnapshotRevision = revision
+        return true
+    }
+
+    /// Re-read and merge inside one actor turn after upload. A reader, source
+    /// import or deletion that changed disk during the upload must survive.
+    /// Prompt persistence precedes progress adoption even on a partial IO error.
+    public func commitSync(_ proposed: SyncMerge.Outcome) throws -> (outcome: SyncMerge.Outcome, advances: [SyncProgressAdvance]) {
+        let liveBooks = try loadBooksChecked()
+        let liveSources = try loadSourcesChecked()
+        let liveSubscriptions = try loadSubscriptionsChecked()
+        let local = SyncPayload(deviceID: "local-commit", books: liveBooks, sources: liveSources,
+                                subscriptions: liveSubscriptions, deletedBooks: try loadBookDeletionsChecked())
+        let incoming = SyncPayload(deviceID: "sync-commit", books: proposed.books, sources: proposed.sources,
+                                   subscriptions: proposed.subscriptions, deletedBooks: proposed.deletedBooks)
+        let merged = SyncMerge.merge(local: local, remote: incoming)
+        let advances = SyncProgressAdvance.detect(local: liveBooks, merged: merged.books)
+        let waiting = try checked([SyncProgressAdvance].self, path: "sync-progress-advances.json", fallback: [])
+        var pending = Dictionary(waiting.filter { advance in
+            merged.books.contains { $0.id == advance.id && $0.sourceID == advance.remoteBook.sourceID && $0.progress == advance.remoteBook.progress }
+        }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for var advance in advances {
+            advance.localProgress = waiting.first(where: { $0.id == advance.id })?.localProgress ?? advance.localProgress
+            pending[advance.id] = advance
+        }
+        guard saveBookDeletions(merged.deletedBooks), saveSyncProgressAdvances(Array(pending.values)) else {
+            throw StorageFailure(path: "同步确认记录", operation: "保存")
+        }
+        if merged.localChanged {
+            guard saveBooks(merged.books), saveSources(merged.sources), saveSubscriptions(merged.subscriptions) else {
+                throw StorageFailure(path: "同步数据", operation: "保存")
+            }
+        }
+        return (merged, advances)
     }
 
     /// Local-only decisions: background sync must not bypass confirmation if
@@ -67,7 +157,8 @@ public actor LibraryStore {
         read([SyncProgressAdvance].self, from: "sync-progress-advances.json") ?? []
     }
 
-    public func saveSyncProgressAdvances(_ advances: [SyncProgressAdvance]) {
+    @discardableResult
+    public func saveSyncProgressAdvances(_ advances: [SyncProgressAdvance]) -> Bool {
         write(advances, to: "sync-progress-advances.json")
     }
 
@@ -100,11 +191,16 @@ public actor LibraryStore {
     }
 
     public func loadSources() -> [BookSource] {
-        read([BookSource].self, from: "sources.json") ?? []
+        let value = read([BookSource].self, from: "sources.json") ?? []
+        sourceSnapshot = value
+        return value
     }
 
-    public func saveSources(_ sources: [BookSource]) {
-        write(sources, to: "sources.json")
+    @discardableResult
+    public func saveSources(_ sources: [BookSource]) -> Bool {
+        guard write(sources, to: "sources.json") else { return false }
+        sourceSnapshot = sources
+        return true
     }
 
     // MARK: - Source subscriptions
@@ -119,7 +215,8 @@ public actor LibraryStore {
         read([SourceSubscription].self, from: "subscriptions.json") ?? []
     }
 
-    public func saveSubscriptions(_ subscriptions: [SourceSubscription]) {
+    @discardableResult
+    public func saveSubscriptions(_ subscriptions: [SourceSubscription]) -> Bool {
         write(subscriptions, to: "subscriptions.json")
     }
 
@@ -159,7 +256,8 @@ public actor LibraryStore {
         FileManager.default.fileExists(atPath: directory.appendingPathComponent("settings.json").path)
     }
 
-    public func saveSettings(_ settings: AppSettings) {
+    @discardableResult
+    public func saveSettings(_ settings: AppSettings) -> Bool {
         write(settings, to: "settings.json")
     }
 
@@ -202,15 +300,29 @@ public actor LibraryStore {
         return content
     }
 
-    public func saveContent(_ content: ChapterContent, bookID: UUID) {
-        write(content, to: contentPath(bookID: bookID, chapterURL: content.chapterURL))
+    @discardableResult
+    public func saveContent(_ content: ChapterContent, bookID: UUID) -> Bool {
+        let path = contentPath(bookID: bookID, chapterURL: content.chapterURL)
+        guard write(content, to: path) else { return false }
+        contentVersions[path, default: 0] += 1
+        return true
+    }
+    public func contentRevision(bookID: UUID, chapterURL: String) -> String {
+        "\(bookEpochs[bookID, default: 0]):\(contentVersions[contentPath(bookID: bookID, chapterURL: chapterURL), default: 0])"
+    }
+    @discardableResult
+    public func saveContent(_ content: ChapterContent, bookID: UUID, ifRevision revision: String) -> Bool {
+        guard contentRevision(bookID: bookID, chapterURL: content.chapterURL) == revision else { return false }
+        return saveContent(content, bookID: bookID)
     }
 
     public func deleteContent(bookID: UUID, chapterURL: String) {
+        contentVersions[contentPath(bookID: bookID, chapterURL: chapterURL), default: 0] += 1
         try? FileManager.default.removeItem(at: directory.appendingPathComponent(contentPath(bookID: bookID, chapterURL: chapterURL)))
     }
 
     public func clearChapterCache(bookID: UUID) {
+        bookEpochs[bookID, default: 0] += 1
         let folder = directory.appendingPathComponent("chapters", isDirectory: true)
         guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
         for file in files where file.lastPathComponent.hasPrefix(bookID.uuidString) {
@@ -429,16 +541,55 @@ public actor LibraryStore {
 
     private func read<T: Decodable>(_ type: T.Type, from relativePath: String) -> T? {
         let url = directory.appendingPathComponent(relativePath)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(type, from: data)
+        do {
+            let value = try decoder.decode(type, from: Data(contentsOf: url))
+            storageFailures[relativePath] = nil
+            return value
+        } catch {
+            let ns = error as NSError
+            if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError { return nil }
+            guard critical(relativePath) else { return nil }
+            report(StorageFailure(path: relativePath, operation: "读取"))
+            if let bytes = try? Data(contentsOf: url.appendingPathExtension("backup")),
+               let backup = try? decoder.decode(type, from: bytes) { return backup }
+            return nil
+        }
     }
 
-    private func write<T: Encodable>(_ value: T, to relativePath: String) {
+    @discardableResult
+    private func write<T: Codable>(_ value: T, to relativePath: String) -> Bool {
         let url = directory.appendingPathComponent(relativePath)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let data = try? encoder.encode(value) else { return }
-        try? data.write(to: url, options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try encoder.encode(value)
+            if critical(relativePath) {
+                // Validate as JSON before rotating a backup. A broken primary
+                // is quarantined, never used to replace a valid backup.
+                if FileManager.default.fileExists(atPath: url.path) {
+                    let old = try Data(contentsOf: url)
+                    if (try? decoder.decode(T.self, from: old)) != nil {
+                        try old.write(to: url.appendingPathExtension("backup"), options: .atomic)
+                    } else {
+                        guard let bytes = try? Data(contentsOf: url.appendingPathExtension("backup")),
+                              (try? decoder.decode(T.self, from: bytes)) != nil else {
+                            throw StorageFailure(path: relativePath, operation: "保存（原文件异常）")
+                        }
+                        try old.write(to: url.appendingPathExtension("corrupt-" + UUID().uuidString), options: .atomic)
+                    }
+                }
+            }
+            try data.write(to: url, options: .atomic)
+            if critical(relativePath), !FileManager.default.fileExists(atPath: url.appendingPathExtension("backup").path) {
+                try data.write(to: url.appendingPathExtension("backup"), options: .atomic)
+            }
+            storageFailures[relativePath] = nil
+            return true
+        } catch {
+            if critical(relativePath) { report(StorageFailure(path: relativePath, operation: "保存")) }
+            return false
+        }
     }
+
 }
 
 /// Stable across launches (unlike `Hashable`'s seeded hashing), used for file names.

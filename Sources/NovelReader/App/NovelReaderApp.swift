@@ -54,6 +54,7 @@ struct RootView: View {
         .sheet(isPresented: $app.isSearching) {
             SearchView()
         }
+        .safeAreaInset(edge: .top) { StorageWarningBanner() }
         .overlay(alignment: .bottom) {
             if let banner = app.banner {
                 Banner(text: banner.text, isError: banner.isError)

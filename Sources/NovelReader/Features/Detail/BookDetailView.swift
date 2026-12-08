@@ -65,6 +65,9 @@ struct BookDetailView: View {
                 }
 
                 actions
+                if let status = app.cleanupStatus[currentBook.id] {
+                    Text(status).font(.footnote).foregroundStyle(.secondary)
+                }
                 Button { showPurification = true } label: {
                     Label("本书文本净化", systemImage: "line.3.horizontal.decrease.circle")
                 }

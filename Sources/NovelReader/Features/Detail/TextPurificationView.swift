@@ -24,6 +24,9 @@ struct TextPurificationView: View {
             } footer: {
                 Text("仅对《\(book.name)》生效，本机保存。按列表顺序替换，替换为空即删除。保留缓存原文，关闭后恢复；阅读中修改规则会停止朗读并回到本章开头。")
             }
+            if let warning = app.purificationWarnings[book.id] {
+                Section("规则执行提示") { Text(warning).font(.footnote).foregroundStyle(.orange) }
+            }
             Section {
                 ForEach($draft.rules) { $rule in
                     NavigationLink {

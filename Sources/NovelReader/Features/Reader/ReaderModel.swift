@@ -20,18 +20,30 @@ final class ReaderModel: ObservableObject {
     private(set) var purificationRevision = 0
     private var unpurifiedContent: ChapterContent?
 
-    private func setContent(_ value: ChapterContent?) {
+    private var purificationRequestID = UUID()
+    @discardableResult
+    private func setContent(_ value: ChapterContent?) async -> Bool {
+        let ticket = UUID()
+        purificationRequestID = ticket
         unpurifiedContent = value
-        content = value.map { app.purifiedContent($0, bookID: book.id) }
+        guard let value else { content = nil; return true }
+        let index = currentIndex
+        let chapterTicket = chapterLoadID
+        let rendered = await app.purifiedContent(value, bookID: book.id)
+        guard purificationRequestID == ticket, chapterLoadID == chapterTicket, currentIndex == index, !Task.isCancelled else { return false }
+        content = rendered
+        return true
     }
 
-    func refreshPurification() {
+    func refreshPurification() async {
         purificationRevision += 1
+        let revision = purificationRevision
+        guard let raw = unpurifiedContent, raw.chapterURL == currentChapter?.url else { return }
         speech.stop()
         nextChapterPrefetchTask?.cancel()
         nextChapterText = nil
         nextChapterTextURL = nil
-        setContent(unpurifiedContent)
+        guard await setContent(raw), revision == purificationRevision else { return }
         currentSentenceIndex = 0
         pendingOffset = 0
         chapterProgress = 0
@@ -355,7 +367,8 @@ final class ReaderModel: ObservableObject {
                 synchronous: false
             )
             guard chapterLoadID == loadID, !Task.isCancelled else { return }
-            setContent(fetched)            // A trial read has no shelf entry to record progress against: the
+            guard await setContent(fetched), chapterLoadID == loadID, !Task.isCancelled else { return }
+            // A trial read has no shelf entry to record progress against: the
             // book may never be added, and writing here would also bump
             // `lastReadAt` and so change which book the app resumes.
             if mode.recordsProgress {
@@ -399,7 +412,7 @@ final class ReaderModel: ObservableObject {
                         synchronous: false
                     )
                     guard chapterLoadID == loadID, !Task.isCancelled else { return }
-                    setContent(retried)
+                    guard await setContent(retried), chapterLoadID == loadID, !Task.isCancelled else { return }
                     if mode.recordsProgress {
                         app.updateProgress(bookID: book.id, chapterIndex: index, chapterTitle: chapter.title, characterOffset: offset)
                     }
@@ -417,12 +430,12 @@ final class ReaderModel: ObservableObject {
                     SpeechController.log.error(
                         "朗读跨章重试仍失败: \(String(describing: error), privacy: .public)"
                     )
-                    setContent(nil)
+                    await setContent(nil)
                     errorMessage = error.localizedDescription
                     speech.stop()
                 }
             } else {
-                setContent(nil)
+                await setContent(nil)
                 errorMessage = error.localizedDescription
                 // Nothing is going to play, so release the session kept alive for
                 // the chapter that failed to load.
@@ -439,7 +452,7 @@ final class ReaderModel: ObservableObject {
     /// read through the normal chapter pipeline on entry (including AI rules).
     func contentForPagination(at index: Int) async throws -> ChapterContent? {
         guard mode.cachesChapters, chapters.indices.contains(index) else { return nil }
-        return app.purifiedContent(try await app.chapterContentPrepared(book: book, chapter: chapters[index]), bookID: book.id)
+        return await app.purifiedContent(try await app.chapterContentPrepared(book: book, chapter: chapters[index]), bookID: book.id)
     }
 
     /// Text of the chapter after the current one, once it is known.
@@ -537,11 +550,10 @@ final class ReaderModel: ObservableObject {
                 return
             }
             guard let text = fetched?.text, !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, self.currentIndex + 1 == target else { return }
-                self.nextChapterText = app.purifiedContent(ChapterContent(chapterURL: chapter.url, text: text, cleaned: fetched?.cleaned ?? false), bookID: book.id).text
-                self.nextChapterTextURL = chapter.url
-            }
+            let rendered = await app.purifiedContent(ChapterContent(chapterURL: chapter.url, text: text, cleaned: fetched?.cleaned ?? false), bookID: book.id)
+            guard let self, self.currentIndex + 1 == target, !Task.isCancelled else { return }
+            self.nextChapterText = rendered.text
+            self.nextChapterTextURL = chapter.url
         }
     }
 
@@ -951,6 +963,7 @@ final class ReaderModel: ObservableObject {
         }
         aiTask = task
         aiProgress = 0
+        defer { aiTask = nil; aiProgress = nil }
         let wasSpeaking = speech.isActive
         if wasSpeaking { speech.stop() }
 
@@ -962,7 +975,7 @@ final class ReaderModel: ObservableObject {
             ) { [weak self] progress in
                 Task { @MainActor in self?.aiProgress = progress }
             }
-            self.setContent(cleaned)
+            guard unpurifiedContent?.chapterURL == cleaned.chapterURL, unpurifiedContent?.text == content.text, await self.setContent(cleaned) else { return }
             // A trial read keeps the cleanup in memory only: writing it would
             // create a chapter file for a book the library does not know about.
             if mode.cachesChapters {
@@ -984,7 +997,7 @@ final class ReaderModel: ObservableObject {
             return
         }
         let restored = content.restored()
-        self.setContent(restored)
+        guard await self.setContent(restored) else { return }
         if mode.cachesChapters {
             app.persistContent(restored, for: book)
         }
