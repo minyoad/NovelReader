@@ -27,6 +27,9 @@ struct SpeechStreamingTests {
 
     @Test("HTTP 类引擎都支持流式，系统朗读不支持")
     func supportsStreaming() {
+        // supportsStreaming describes the service protocol; fish.audio does use
+        // a chunked HTTP response. Whether the player actually streams it is a
+        // separate decision in streamingContainerIfAny (see below).
         #expect(ProviderSpeechClient.supportsStreaming(.fishAudio))
         #expect(ProviderSpeechClient.supportsStreaming(.azure))
         #expect(ProviderSpeechClient.supportsStreaming(.doubao))
@@ -49,10 +52,13 @@ struct SpeechStreamingTests {
     func streamingIsEngineLevel() {
         // 这条测试约束一个顺序：流式判断本身不查缓存，因此调用方必须先查
         // 磁盘缓存再决定是否请求。曾经漏掉这一步，结果是缓存只写不读。
-        for engine in [TTSEngine.edge, .azure, .doubao, .cosyVoice, .fishAudio, .openAICompatible] {
+        for engine in [TTSEngine.edge, .azure, .doubao, .cosyVoice, .openAICompatible] {
             #expect(ProviderSpeechClient.streamingContainerIfAny(configured(engine)) != nil,
                     "\(engine) 应当可以流式，缓存命中由调用方拦截")
         }
+        // fish.audio 整体合成完才吐音频，流式没有首声收益，且 AVPlayer 读空临时
+        // 文件会报 -11849 导致无声，因此明确不走流式。
+        #expect(ProviderSpeechClient.streamingContainerIfAny(configured(.fishAudio)) == nil)
         #expect(ProviderSpeechClient.streamingContainerIfAny(TTSSettings(engine: .system)) == nil)
     }
 
@@ -61,7 +67,7 @@ struct SpeechStreamingTests {
         var settings = TTSSettings(engine: .system)
         settings.cacheEnabled = true
         #expect(ProviderSpeechClient.streamingContainerIfAny(settings) == nil)
-        #expect(ProviderSpeechClient.streamingContainerIfAny(configured(.fishAudio)) == "mp3")
+        #expect(ProviderSpeechClient.streamingContainerIfAny(configured(.fishAudio)) == nil)
         #expect(ProviderSpeechClient.streamingContainerIfAny(configured(.edge)) == "mp3")
     }
 
