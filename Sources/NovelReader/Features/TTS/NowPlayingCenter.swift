@@ -59,6 +59,16 @@ final class NowPlayingCenter {
     private var elapsed: Double = 0
     private var duration: Double = 0
     private var isPlaying = false
+    /// True while the next piece of audio is being fetched, so the system can
+    /// show "buffering" rather than "paused".
+    private var isWaiting = false
+
+    /// Second line while a fetch is in flight.
+    ///
+    /// The system's playback state cannot say "waiting" (`MPNowPlayingPlaybackState`
+    /// has no such case), and leaving the sentence there made the card look
+    /// paused mid-sentence. This states what is actually happening.
+    private static let waitingLine = "正在获取音频…"
     /// Current sentence, shown under the title on the Lock Screen.
     private var subtitle = ""
 
@@ -182,10 +192,17 @@ final class NowPlayingCenter {
     ///
     /// Called on every sentence change: frequent enough that the progress bar
     /// stays in step, rare enough that it costs nothing.
-    func update(elapsed: Double, duration: Double, isPlaying: Bool) {
+    ///
+    /// `isWaiting` covers the gap between one chunk finishing and the next one
+    /// arriving from the service. Without it the system card showed "paused"
+    /// for what is really a download, which read as if the reader had stopped
+    /// playing — the lock screen's play button said "resume" for audio that was
+    /// already on its way.
+    func update(elapsed: Double, duration: Double, isPlaying: Bool, isWaiting: Bool = false) {
         self.elapsed = max(elapsed, 0)
         self.duration = max(duration, 0)
         self.isPlaying = isPlaying
+        self.isWaiting = isWaiting && !isPlaying
         push()
     }
 
@@ -196,6 +213,7 @@ final class NowPlayingCenter {
         elapsed = 0
         duration = 0
         isPlaying = false
+        isWaiting = false
         subtitle = ""
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
@@ -228,7 +246,7 @@ final class NowPlayingCenter {
         // read right now. The author moves to the album field, where it does
         // not cost one of the visible lines, and takes the second line back
         // when nothing is being read.
-        let secondLine = subtitle.isEmpty ? track.artist : subtitle
+        let secondLine = isWaiting ? Self.waitingLine : (subtitle.isEmpty ? track.artist : subtitle)
         if !secondLine.isEmpty {
             info[MPMediaItemPropertyArtist] = secondLine
         }
@@ -244,6 +262,10 @@ final class NowPlayingCenter {
         }
 
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        // iOS's `MPNowPlayingPlaybackState` has no `.waiting` — only playing,
+        // paused, stopped and interrupted. A download therefore cannot be
+        // expressed through the state alone, so the pause the system sees is
+        // explained on the second line instead (see `waitingSubtitle` below).
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
     }
 

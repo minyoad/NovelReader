@@ -490,7 +490,12 @@ final class SpeechController: NSObject, ObservableObject {
         nowPlaying.update(
             elapsed: timeline.elapsed(before: currentIndex, atRate: settings.rate),
             duration: timeline.duration(atRate: settings.rate),
-            isPlaying: isPlaying
+            isPlaying: isPlaying,
+            // A chunk that is still being fetched is "waiting", not "paused":
+            // the reader did not press pause, the service has not sent the
+            // audio yet. Showing "paused" there made the lock screen offer a
+            // resume button for something that was already in flight.
+            isWaiting: isActive && !isSpeaking && !isPaused
         )
     }
 
@@ -800,6 +805,10 @@ final class SpeechController: NSObject, ObservableObject {
     private func markWaitingForNetwork(chunkIndex: Int, attempt: Int) {
         isPreparing = true
         grace.begin(reason: "network-retry-\(chunkIndex)-\(attempt)")
+        // The lock screen has to learn about this too: it was showing "playing"
+        // while nothing was coming out, and it kept showing that for the whole
+        // retry. Publishing here turns it into "waiting" for the gap.
+        publishNowPlaying()
     }
 
     private func startChunk(at index: Int, fromSentence sentence: Int) {
@@ -827,6 +836,9 @@ final class SpeechController: NSObject, ObservableObject {
         isSpeaking = false
         isPaused = false
         onSentenceChange?(sentence)
+        // Entering a new chunk is a fetch: tell the system it is waiting, so the
+        // gap between chapters shows as buffering rather than a pause.
+        publishNowPlaying()
 
         let chunk = chunks[index]
         let settings = self.settings
