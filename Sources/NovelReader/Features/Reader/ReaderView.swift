@@ -990,9 +990,18 @@ private struct ReaderBottomBar: View {
                     // Remote engines need a moment before the first sound; a
                     // spinner explains the silence instead of looking like the
                     // button did nothing.
+                    //
+                    // The button keeps its normal filled look: an outline in its
+                    // place was legible but broke the bar's shape, and the
+                    // controls either side stay filled. The spinner takes the
+                    // button's *foreground* colour — the one the play icon uses
+                    // on the same fill — so it is visible instead of blending
+                    // into an accent-coloured disc, as the old `theme.accent`
+                    // tint did.
                     ProgressView()
-                        .tint(theme.accent)
-                        .frame(width: 28, height: 28)
+                        .progressViewStyle(.circular)
+                        .tint(theme.background)
+                        .frame(width: 30, height: 30)
                 } else {
                     Image(systemName: model.speech.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 30))
