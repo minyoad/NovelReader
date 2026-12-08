@@ -708,7 +708,14 @@ final class SpeechController: NSObject, ObservableObject {
         while true {
             try Task.checkCancellation()
             do {
+                // Timing each request is what separates "the service is slow"
+                // from "the app is stuck": without a start/finish pair a stall
+                // looks identical to a request that never happened.
+                let requestStarted = Date()
+                Self.log.notice("chunk \(chunkIndex) 请求开始: \(chunk.text.count) 字, 引擎 \(settings.engine.rawValue, privacy: .public), 第 \(attempt + 1) 次")
                 let audio = try await Self.audio(for: chunk, key: key, settings: settings, store: store)
+                let took = -requestStarted.timeIntervalSinceNow
+                Self.log.notice("chunk \(chunkIndex) 请求返回: \(audio.audio.count) 字节, 用时 \(String(format: "%.2f", took))s")
                 if attempt > 0 {
                     // The recovery itself used to be silent: a listener in a
                     // tunnel saw silence, then audio, and the log had no
@@ -832,6 +839,7 @@ final class SpeechController: NSObject, ObservableObject {
         let settings = self.settings
         let key = cacheKey(for: chunk)
         let store = self.store
+        Self.log.notice("chunk \(index)/\(self.chunks.count) 开始取音频: \(chunk.text.count) 字, 句子 \(chunk.sentenceStart)+\(chunk.sentenceCount), 引擎 \(settings.engine.rawValue, privacy: .public), 缓存 \(settings.cacheEnabled ? "开" : "关")")
 
         // A prefetched chunk starts instantly; play it without a second trip
         // through the network or the disk cache.
@@ -1137,6 +1145,7 @@ final class SpeechController: NSObject, ObservableObject {
             isPreparing = false
             isSpeaking = true
             isPaused = false
+            Self.log.notice("chunk \(index) 开播: \(audio.count) 字节, 时长 \(String(format: "%.1f", player.duration))s")
             startProgressTimer()
             // Audio is now actually coming out, so publish the playing state:
             // the pre-play publish said "paused", and nothing else would correct
