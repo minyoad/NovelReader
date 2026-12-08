@@ -85,6 +85,9 @@ final class SpeechController: NSObject, ObservableObject {
     private var prefetchTasks: [Int: Task<Void, Never>] = [:]
     private var prefetchNextChapterTask: Task<Void, Never>?
     private var currentChunkBoundaries: [EdgeSentenceBoundary] = []
+    /// A speed/pitch change made while a chunk was playing, held until the
+    /// next chunk starts so the current one is not interrupted mid-sentence.
+    private var pendingTuningSettings: TTSSettings?
     /// The sentence playback actually started from inside the current chunk.
     ///
     /// A chunk is synthesized from its own first sentence, so starting at
@@ -179,6 +182,29 @@ final class SpeechController: NSObject, ObservableObject {
             || settings.voiceIdentifier != self.settings.voiceIdentifier
         guard changed else {
             self.settings = settings
+            return
+        }
+
+        // A speed or pitch tweak is a tuning knob, not a command to stop: a
+        // remote chunk can take seconds to synthesize, and killing the one
+        // already playing to re-synthesize it at the new speed leaves the
+        // listener staring at a spinner. Let the current chunk finish and pick
+        // the new settings up from the next one. Anything else — engine, voice,
+        // server — genuinely changes the audio source and does have to restart.
+        let onlyTuning = settings.engine == self.settings.engine
+            && settings.remote == self.settings.remote
+            && settings.voiceIdentifier == self.settings.voiceIdentifier
+        if onlyTuning, isSpeaking, let player = audioPlayer, player.isPlaying {
+            self.settings = settings
+            // Drop ahead-of-time work made for the old speed; the next chunk
+            // and the next chapter will be re-planned from the new settings.
+            prefetchTasks.values.forEach { $0.cancel() }
+            prefetchTasks.removeAll()
+            prefetched = nil
+            prefetchNextChapterTask?.cancel()
+            prefetchNextChapterTask = nil
+            prefetchedNextChapter = nil
+            pendingTuningSettings = settings
             return
         }
 
@@ -337,6 +363,7 @@ final class SpeechController: NSObject, ObservableObject {
         isPaused = false
         isPreparing = false
         prefetched = nil
+        pendingTuningSettings = nil
         // The system UI is cleared only when reading ends for good; a chapter
         // switch keeps it up and the pending play() refreshes the progress.
         if !keepingSession {
@@ -531,7 +558,12 @@ final class SpeechController: NSObject, ObservableObject {
             chunks = []
             return
         }
-        chunks = SpeechChunker.sentenceChunks(sentences)
+        // fish.audio generates audio token by token, so a 300-character chunk
+        // can take twenty seconds before the first sound. A much shorter chunk
+        // starts playback far sooner; the cost is more requests, which the
+        // prefetch chain hides once reading is under way.
+        let limit = settings.engine == .fishAudio ? 110 : SpeechChunker.maxCharacters
+        chunks = SpeechChunker.sentenceChunks(sentences, maxCharacters: limit)
     }
 
     /// Rebuilds the mapping used for the system progress bar.
@@ -732,6 +764,12 @@ final class SpeechController: NSObject, ObservableObject {
     }
 
     private func startChunk(at index: Int, fromSentence sentence: Int) {
+        // A speed/pitch tweak made while audio was playing was deferred so the
+        // current chunk could finish; this is the next chunk, so apply it now.
+        if let pending = pendingTuningSettings {
+            pendingTuningSettings = nil
+            settings = pending
+        }
         guard chunks.indices.contains(index) else {
             finishQueue()
             return
@@ -832,7 +870,13 @@ final class SpeechController: NSObject, ObservableObject {
             audio = result.audio
             boundaries = result.boundaries
         case .azure, .doubao, .cosyVoice, .fishAudio:
+            let started = Date()
             audio = try await ProviderSpeechClient().synthesize(text: chunk.text, settings: settings)
+            // Kept at debug: useful when a slow model makes start-up feel
+            // broken, but too chatty for a normal listening session.
+            Self.log.debug(
+                "\(settings.engine.rawValue, privacy: .public) 合成 \(audio.count) B, 耗时 \(Int(-started.timeIntervalSinceNow * 1000))ms, 文本 \(chunk.text.count) 字"
+            )
         case .openAICompatible:
             audio = try await OpenAISpeechClient().synthesize(
                 text: chunk.text,

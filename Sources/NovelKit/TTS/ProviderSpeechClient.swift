@@ -82,7 +82,13 @@ public struct ProviderSpeechClient: Sendable {
                 "format": "mp3",
                 "normalize": true,
                 "chunk_length": 300,
-                "prosody": ["speed": max(0.25, min(4, settings.rate / 0.5)), "volume": 0]
+                // Prefer time-to-first-audio over the last bit of quality:
+                // the reader is waiting for the next sentence.
+                "latency": "low",
+                // Fish accepts 0.5...2.0 only; the slider maps to 0.5...2.0 of
+                // normal speed, so clamp rather than send an out-of-range value
+                // the service may reject or mis-synthesize.
+                "prosody": ["speed": max(0.5, min(2.0, settings.rate / 0.5)), "volume": 0]
             ]
             let reference = service.voice.trimmingCharacters(in: .whitespacesAndNewlines)
             if !reference.isEmpty { body["reference_id"] = reference }

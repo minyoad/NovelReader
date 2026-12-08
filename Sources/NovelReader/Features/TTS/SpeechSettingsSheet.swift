@@ -58,7 +58,12 @@ struct SpeechSettingsSheet: View {
                 app.saveSettings()
                 applyTask?.cancel()
                 applyTask = Task {
-                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    // Long enough that dragging the speed slider does not
+                    // restart synthesis at every intermediate value — fish.audio
+                    // chunks take seconds to synthesize, so each restart would
+                    // only ever show a spinner. The change lands once the drag
+                    // settles.
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
                     guard !Task.isCancelled else { return }
                     speech.configure(newValue)
                 }
